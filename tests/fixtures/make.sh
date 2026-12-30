@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# Makes the sample archives beside this script, with tools other than justzip:
+# GNU tar, gzip and Python on Linux, and through WSL the bsdtar that Windows
+# ships and 7-Zip. Usage: make.sh <work folder on a Linux disk> <bsdtar.exe> <7z.exe>
+set -euo pipefail
+
+out=$(cd "$(dirname "$0")" && pwd)
+work=$1
+bsdtar=$2
+sevenzip=$3
+export TZ=UTC LC_ALL=C.UTF-8
+
+mkdir "$work"
+cd "$work"
+
+long_dir=tree/$(printf 'd%.0s' {1..60})/$(printf 'e%.0s' {1..60})
+long_file=$long_dir/$(printf 'f%.0s' {1..70})
+mkdir -p "$long_dir"
+printf 'hello\n' >tree/hello.txt
+printf '#!/bin/sh\necho run\n' >tree/run.sh
+: >tree/empty
+python3 -I - <<'EOF'
+with open("tree/big.bin", "wb") as f:
+    f.write(bytes(i * i // 7 % 251 for i in range(100_000)))
+with open("sparse.bin", "wb") as f:
+    for k in range(30):
+        f.seek(k * 16384)
+        f.write(bytes([ord("a") + k % 26]) * 4096)
+    f.truncate(600_000)
+with open("hole.bin", "wb") as f:
+    f.truncate(100_000)
+EOF
+printf 'long\n' >"$long_file"
+printf 'korean\n' >tree/한글.txt
+ln -s hello.txt tree/link
+ln tree/hello.txt tree/hard
+chmod 755 tree tree/run.sh "$long_dir" "$(dirname "$long_dir")"
+chmod 644 tree/hello.txt tree/empty tree/big.bin "$long_file" tree/한글.txt
+find tree sparse.bin hole.bin -exec touch -h -d '2001-02-03T04:05:06Z' {} +
+touch -d '2001-02-03T04:05:06.123456700Z' tree/run.sh
+touch -d '2002-03-04T05:06:07Z' tree
+
+pack() {
+    local name=$1
+    shift
+    tar --sort=name --owner=0 --group=0 --numeric-owner -cf "$name" "$@"
+}
+pack gnutar-ustar.tar --format=ustar tree
+pack gnutar-gnu.tar --format=gnu tree
+pack gnutar-pax.tar --format=posix tree
+pack sparse-oldgnu.tar --format=gnu -S sparse.bin hole.bin
+pack sparse-pax-0.0.tar --format=posix -S --sparse-version=0.0 sparse.bin hole.bin
+pack sparse-pax-0.1.tar --format=posix -S --sparse-version=0.1 sparse.bin hole.bin
+pack sparse-pax-1.0.tar --format=posix -S --sparse-version=1.0 sparse.bin hole.bin
+
+shared=$(mktemp -d -p "$out" work.XXXXXX)
+trap 'rm -r "$shared"' EXIT
+cp gnutar-pax.tar "$shared/in.tar"
+(
+    cd "$shared"
+    "$bsdtar" -cf bsdtar-pax.tar --format pax @in.tar
+    "$bsdtar" -cf bsdtar-ustar.tar --format ustar @in.tar
+    mkdir files
+    cp "$work/tree/hello.txt" "$work/tree/big.bin" files/
+    "$sevenzip" a -ttar 7zip.tar ./files >/dev/null
+)
+mv "$shared"/bsdtar-pax.tar "$shared"/bsdtar-ustar.tar "$shared"/7zip.tar .
+
+python3 -I - <<'EOF'
+import tarfile
+
+with tarfile.open("gnutar-pax.tar") as source, tarfile.open(
+    "python-pax.tar", "w", format=tarfile.PAX_FORMAT
+) as target:
+    for member in source:
+        target.addfile(member, source.extractfile(member) if member.isreg() else None)
+EOF
+
+for name in *.tar; do
+    gzip -9n <"$name" >"$out/$name.gz"
+done
+cp gnutar-ustar.tar "$out/gnutar-ustar.tar"
+
+printf 'some notes\n' >notes.txt
+touch -d '2003-04-05T06:07:08Z' notes.txt
+gzip -kN notes.txt
+cp notes.txt.gz "$out/notes.gz"
+gzip -n <notes.txt >"$out/no-name.gz"
+cat notes.txt.gz <(printf 'and more\n' | gzip -1n) <(gzip -n </dev/null) >"$out/members.gz"
+head -c 8000000 /dev/zero | gzip -9n >"$out/zeros.gz"
+cp "$out/gnutar-ustar.tar.gz" "$out/holds-a-tar.gz"
+cp "$out/notes.gz" "$out/holds-text.tar.gz"
+python3 -I - "$out/all-header-fields.gz" <<'EOF'
+import struct
+import sys
+import zlib
+
+data = b"every optional field\n"
+extra = b"Ap\x04\x00abcd"
+header = b"\x1f\x8b\x08\x1f" + struct.pack("<IBB", 981173106, 2, 3)
+header += struct.pack("<H", len(extra)) + extra + b"fields.txt\0" + b"a comment\0"
+header += struct.pack("<H", zlib.crc32(header) & 0xFFFF)
+packer = zlib.compressobj(9, zlib.DEFLATED, -15)
+body = packer.compress(data) + packer.flush()
+with open(sys.argv[1], "wb") as f:
+    f.write(header + body + struct.pack("<II", zlib.crc32(data), len(data)))
+EOF

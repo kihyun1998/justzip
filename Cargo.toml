@@ -1,0 +1,10 @@
+[package]
+name = "justzip"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Unpacks tar, tar.gz and gz safely into a new folder, with no dependencies."
+repository = "https://github.com/kihyun1998/justzip"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }

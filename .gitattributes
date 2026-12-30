@@ -1,2 +1,5 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+tests/fixtures/*.gz binary
+tests/fixtures/*.tar binary
+*.sh text eol=lf

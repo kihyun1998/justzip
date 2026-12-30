@@ -1,0 +1,303 @@
+use std::fs;
+use std::path::Path;
+
+use justzip::{RenameReason, SkipReason, unpack_tar_gz};
+
+use crate::common::{Entry, Tar, TempDir, at, fixture, list, modified, options, skipped, unpack};
+
+fn renamed(report: &justzip::Report) -> Vec<(String, String, RenameReason)> {
+    let renamed = report.renamed().iter();
+    renamed
+        .map(|entry| {
+            let path = entry.path().to_str().unwrap().replace('\\', "/");
+            (entry.name().to_string(), path, entry.reason())
+        })
+        .collect()
+}
+
+#[test]
+fn names_windows_cannot_store_are_changed_there_and_kept_elsewhere() {
+    use RenameReason::{Character, Reserved, TrailingDotOrSpace};
+    for (name, changed, reason) in [
+        ("a:b.txt", "a_b.txt", Character),
+        ("what?*.txt", "what__.txt", Character),
+        ("<\"|>", "____", Character),
+        ("back\\slash", "back_slash", Character),
+        ("tab\t.txt", "tab_.txt", Character),
+        ("CON.txt", "_CON.txt", Reserved),
+        ("nul", "_nul", Reserved),
+        ("Aux.tar.gz", "_Aux.tar.gz", Reserved),
+        ("com1", "_com1", Reserved),
+        ("LPT\u{b2}.x", "_LPT\u{b2}.x", Reserved),
+        ("prn .txt", "_prn .txt", Reserved),
+        ("conout$", "_conout$", Reserved),
+        ("dot.", "dot_", TrailingDotOrSpace),
+        ("space ", "space_", TrailingDotOrSpace),
+        ("many. .", "many. _", TrailingDotOrSpace),
+        ("con/file", "_con/file", Reserved),
+    ] {
+        let temp = TempDir::new();
+        let dest = temp.join("out");
+        let report = unpack(Tar::new().file(name, "content"), &dest);
+        let expected = if cfg!(windows) { changed } else { name };
+        assert_eq!(list(&dest).last().unwrap(), expected, "{name}");
+        if cfg!(windows) {
+            assert_eq!(renamed(&report), [(name.into(), changed.into(), reason)]);
+        } else {
+            assert!(report.renamed().is_empty(), "{name}");
+        }
+    }
+}
+
+#[test]
+fn only_what_is_there_at_the_end_is_reported_as_renamed() {
+    let temp = TempDir::new();
+    let dest = temp.join("out");
+    let tar = Tar::new()
+        .file("twice:", "old")
+        .file("twice:", "new")
+        .file("deep/er/file", "x")
+        .symlink("way", "deep/er")
+        .symlink("link:", "way/..")
+        .symlink("way", ".");
+    let report = unpack(tar, &dest);
+    assert_eq!(
+        skipped(&report),
+        [("link:".into(), SkipReason::LinkOutside)]
+    );
+    if cfg!(windows) {
+        let character = RenameReason::Character;
+        assert_eq!(
+            renamed(&report),
+            [("twice:".into(), "twice_".into(), character)]
+        );
+    }
+}
+
+#[test]
+fn names_that_only_resemble_device_names_are_kept() {
+    let temp = TempDir::new();
+    let dest = temp.join("out");
+    let names = ["COM10.txt", "CONsole", "LPT", "com0", "nu.l", "x.con"];
+    let tar = names
+        .iter()
+        .fold(Tar::new(), |tar, name| tar.file(name, ""));
+    let report = unpack(tar, &dest);
+    assert!(report.renamed().is_empty(), "{report:?}");
+    assert_eq!(list(&dest), names);
+}
+
+#[test]
+fn links_follow_the_names_that_were_changed() {
+    let temp = TempDir::new();
+    let dest = temp.join("out");
+    let tar = Tar::new()
+        .file("a:b/file.", "content")
+        .hard_link("hard", "a:b/file.")
+        .symlink("soft", "a:b/file.");
+    let report = unpack(tar, &dest);
+    assert!(report.skipped().is_empty(), "{report:?}");
+    assert_eq!(fs::read(dest.join("hard")).unwrap(), b"content");
+    assert_eq!(fs::read(dest.join("soft")).unwrap(), b"content");
+}
+
+#[test]
+fn a_name_that_is_not_utf_8_is_kept_where_the_system_can_store_it() {
+    let temp = TempDir::new();
+    let dest = temp.join("out");
+    let report = unpack_tar_gz(fixture("bsdtar-ustar.tar.gz"), &dest, options()).unwrap();
+    let name = b"tree/\xc7\xd1\xb1\xdb.txt";
+    if cfg!(any(windows, target_vendor = "apple")) {
+        let [renamed] = report.renamed() else {
+            panic!("{report:?}")
+        };
+        assert_eq!(renamed.name().as_bytes(), name);
+        assert_eq!(renamed.reason(), RenameReason::NotUtf8);
+        assert_eq!(fs::read(dest.join(renamed.path())).unwrap(), b"korean\n");
+    } else {
+        assert!(report.renamed().is_empty(), "{report:?}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let path = dest.join(std::ffi::OsStr::from_bytes(name));
+            assert_eq!(fs::read(path).unwrap(), b"korean\n");
+        }
+    }
+}
+
+#[test]
+fn of_two_entries_with_one_name_the_later_remains() {
+    let temp = TempDir::new();
+    let dest = temp.join("out");
+    let tar = Tar::new()
+        .file("file", "old and longer")
+        .hard_link("other", "file")
+        .file("./file", "new")
+        .file("target", "target")
+        .symlink("link", "target")
+        .file("link", "no link")
+        .file("to-link", "file")
+        .symlink("to-link", "target")
+        .folder("folder")
+        .file("folder", "no folder")
+        .file("to-folder", "file")
+        .folder("to-folder")
+        .file("to-folder/inside", "x")
+        .hard_link("again", "target")
+        .hard_link("again", "target")
+        .hard_link("target", "target");
+    let report = unpack(tar, &dest);
+    assert!(report.skipped().is_empty(), "{report:?}");
+    let read = |name: &str| fs::read_to_string(dest.join(name)).unwrap();
+    assert_eq!(read("file"), "new");
+    assert_eq!(read("other"), "old and longer");
+    assert_eq!(read("target"), "target");
+    assert_eq!(read("link"), "no link");
+    assert_eq!(
+        fs::read_link(dest.join("to-link")).unwrap(),
+        Path::new("target")
+    );
+    assert_eq!(read("folder"), "no folder");
+    assert_eq!(read("again"), "target");
+    assert_eq!(
+        list(&dest),
+        [
+            "again",
+            "file",
+            "folder",
+            "link",
+            "other",
+            "target",
+            "to-folder/",
+            "to-folder/inside",
+            "to-link"
+        ]
+    );
+}
+
+#[test]
+fn an_entry_that_is_skipped_does_not_take_the_place_of_an_earlier_one() {
+    let temp = TempDir::new();
+    let dest = temp.join("out");
+    let tar = Tar::new()
+        .file("file", "kept")
+        .symlink("file", "../outside")
+        .hard_link("file", "nothing")
+        .symlink("file", "");
+    let report = unpack(tar, &dest);
+    assert_eq!(report.skipped().len(), 3);
+    assert_eq!(fs::read(dest.join("file")).unwrap(), b"kept");
+    assert_eq!(list(&dest), ["file"]);
+}
+
+#[test]
+fn a_folder_that_holds_something_is_not_replaced() {
+    let temp = TempDir::new();
+    let dest = temp.join("out");
+    let tar = Tar::new()
+        .folder("folder")
+        .file("folder/file", "x")
+        .file("folder", "y");
+    assert_eq!(
+        skipped(&unpack(tar, &dest)),
+        [("folder".into(), SkipReason::NameTaken)]
+    );
+    assert_eq!(list(&dest), ["folder/", "folder/file"]);
+}
+
+#[test]
+fn an_entry_that_replaces_a_folder_keeps_its_own_time() {
+    let temp = TempDir::new();
+    let dest = temp.join("out");
+    let entry = Entry {
+        path: b"entry",
+        time: 1_200_000_000,
+        ..Entry::default()
+    };
+    unpack(Tar::new().folder("entry").entry(entry), &dest);
+    assert_eq!(modified(&dest.join("entry")), at(1_200_000_000));
+}
+
+fn ignores_case(temp: &TempDir) -> bool {
+    fs::write(temp.join("probe"), "").unwrap();
+    let ignores = temp.join("PROBE").exists();
+    fs::remove_file(temp.join("probe")).unwrap();
+    ignores
+}
+
+#[test]
+fn of_two_names_the_file_system_takes_for_one_the_first_is_kept() {
+    let temp = TempDir::new();
+    let dest = temp.join("out");
+    let ignores_case = ignores_case(&temp);
+    let tar = Tar::new()
+        .file("A.txt", "first")
+        .file("a.txt", "second")
+        .symlink("a.TXT", "A.txt")
+        .file("Folder/one", "one")
+        .file("folder/two", "two")
+        .file("folder/ONE", "other")
+        .file("folder", "file");
+    let report = unpack(tar, &dest);
+    assert_eq!(fs::read(dest.join("A.txt")).unwrap(), b"first");
+    assert_eq!(fs::read(dest.join("Folder/one")).unwrap(), b"one");
+    assert_eq!(fs::read(dest.join("folder/two")).unwrap(), b"two");
+    let taken = |name: &str| (name.to_string(), SkipReason::NameTaken);
+    if ignores_case {
+        let expected = ["a.txt", "a.TXT", "folder/ONE", "folder"].map(taken);
+        assert_eq!(skipped(&report), expected);
+    } else {
+        assert_eq!(skipped(&report), [taken("folder")]);
+        assert_eq!(fs::read(dest.join("a.txt")).unwrap(), b"second");
+    }
+}
+
+#[test]
+fn a_changed_name_does_not_replace_the_entry_that_has_it() {
+    let temp = TempDir::new();
+    let dest = temp.join("out");
+    let report = unpack(Tar::new().file("a_b", "first").file("a:b", "second"), &dest);
+    assert_eq!(fs::read(dest.join("a_b")).unwrap(), b"first");
+    if cfg!(windows) {
+        assert_eq!(skipped(&report), [("a:b".into(), SkipReason::NameTaken)]);
+        assert!(report.renamed().is_empty());
+    } else {
+        assert!(report.skipped().is_empty());
+    }
+}
+
+#[test]
+fn an_entry_below_a_file_is_skipped() {
+    let temp = TempDir::new();
+    let dest = temp.join("out");
+    let tar = Tar::new()
+        .file("file", "content")
+        .file("file/below", "x")
+        .folder("file/a/b");
+    let report = unpack(tar, &dest);
+    let taken = SkipReason::NameTaken;
+    assert_eq!(
+        skipped(&report),
+        [("file/below".into(), taken), ("file/a/b".into(), taken)]
+    );
+    assert_eq!(fs::read(dest.join("file")).unwrap(), b"content");
+}
+
+#[test]
+fn an_entry_for_the_top_folder_is_not_a_file() {
+    let temp = TempDir::new();
+    let dest = temp.join("out");
+    let report = unpack(Tar::new().folder("./").file("a", "x"), &dest);
+    assert!(report.skipped().is_empty() && report.renamed().is_empty());
+    assert_eq!(list(&dest), ["a"]);
+    let entry = Entry {
+        path: b"./",
+        content: b"x",
+        ..Entry::default()
+    };
+    let result = crate::common::try_unpack(Tar::new().entry(entry), &temp.join("other"));
+    assert!(
+        matches!(result, Err(justzip::Error::Damaged { .. })),
+        "{result:?}"
+    );
+}
