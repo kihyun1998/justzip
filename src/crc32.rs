@@ -39,6 +39,12 @@ pub(crate) struct Crc32 {
 }
 
 impl Crc32 {
+    pub(crate) fn of(bytes: &[u8]) -> u32 {
+        let mut crc = Self::default();
+        crc.update(bytes);
+        crc.value()
+    }
+
     pub(crate) fn update(&mut self, bytes: &[u8]) {
         let mut state = !self.value;
         let mut chunks = bytes.chunks_exact(8);
@@ -71,22 +77,16 @@ impl Crc32 {
 mod tests {
     use super::*;
 
-    fn of(bytes: &[u8]) -> u32 {
-        let mut crc = Crc32::default();
-        crc.update(bytes);
-        crc.value()
-    }
-
     #[test]
     fn matches_the_published_check_value() {
-        assert_eq!(of(b"123456789"), 0xcbf4_3926);
-        assert_eq!(of(b""), 0);
+        assert_eq!(Crc32::of(b"123456789"), 0xcbf4_3926);
+        assert_eq!(Crc32::of(b""), 0);
     }
 
     #[test]
     fn is_the_same_however_the_input_is_split() {
         let data: Vec<u8> = (0..1000u32).map(|i| (i * 7 + i / 13) as u8).collect();
-        let whole = of(&data);
+        let whole = Crc32::of(&data);
         assert_eq!(whole, 0x0af1_c7fb);
         for cut in [1, 3, 7, 8, 9, 500, 999] {
             let mut crc = Crc32::default();

@@ -2,7 +2,7 @@ use std::fmt;
 use std::io;
 use std::path::PathBuf;
 
-use crate::report::EntryName;
+use crate::report::{EntryName, Skipped};
 
 /// Why unpacking failed.
 #[derive(Debug)]
@@ -18,7 +18,7 @@ pub enum Error {
     /// An entry's path leaves the destination.
     #[non_exhaustive]
     UnsafePath {
-        /// The path as the archive stores it.
+        /// The path in the archive.
         name: EntryName,
     },
     /// The archive holds more than the app allows.
@@ -29,6 +29,22 @@ pub enum Error {
     },
     /// The app's progress callback asked to stop.
     Stopped,
+    /// Entries of a zip are encrypted. Nothing was written.
+    ///
+    /// Where other entries cannot be unpacked for another reason,
+    /// [`Error::UnsupportedEntries`] follows once a password is there.
+    #[non_exhaustive]
+    PasswordRequired {
+        /// The encrypted entries, in the order of the archive.
+        entries: Vec<EntryName>,
+    },
+    /// Entries of a zip use a compression or encryption method this library
+    /// does not have. Nothing was written.
+    #[non_exhaustive]
+    UnsupportedEntries {
+        /// Those entries, in the order of the archive, each with the reason.
+        entries: Vec<Skipped>,
+    },
     /// The archive is truncated or its content is not valid.
     #[non_exhaustive]
     Damaged {
@@ -95,6 +111,16 @@ impl fmt::Display for Error {
                 limit: Limit::Files,
             } => f.write_str("the file count limit was reached"),
             Self::Stopped => f.write_str("stopped by the app"),
+            Self::PasswordRequired { entries } => {
+                write!(f, "{} encrypted entries need a password", entries.len())
+            }
+            Self::UnsupportedEntries { entries } => {
+                write!(
+                    f,
+                    "{} entries use a method that is not supported",
+                    entries.len()
+                )
+            }
             Self::Damaged { detail } => write!(f, "the archive is damaged: {detail}"),
             Self::Unsupported { detail } => write!(f, "not supported: {detail}"),
             Self::Io(error) => write!(f, "input/output failed: {error}"),

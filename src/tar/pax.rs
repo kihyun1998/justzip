@@ -1,7 +1,7 @@
 use std::time::SystemTime;
 
-use super::header::time;
 use crate::Error;
+use crate::time::since_1970;
 
 /// What the records of a pax extended header say (POSIX pax, "pax Extended
 /// Header") about the entry after it.
@@ -136,8 +136,8 @@ fn moment(value: &[u8]) -> Option<SystemTime> {
         nanoseconds * 10 + u32::from(fraction.get(i).map_or(0, |digit| digit - b'0'))
     });
     match (negative, nanoseconds) {
-        (false, _) => time(seconds, nanoseconds),
-        (true, 0) => time(-seconds, 0),
-        (true, _) => time(-seconds - 1, 1_000_000_000 - nanoseconds),
+        (false, _) => since_1970(seconds, nanoseconds),
+        (true, 0) => since_1970(-seconds, 0),
+        (true, _) => since_1970(-seconds - 1, 1_000_000_000 - nanoseconds),
     }
 }

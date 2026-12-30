@@ -3,7 +3,7 @@ use std::time::{Duration, SystemTime};
 
 use crate::Error;
 use crate::crc32::Crc32;
-use crate::deflate::{Inflate, Status};
+use crate::deflate::Inflate;
 use crate::options::Progress;
 use crate::stream::{ByteStream, Source};
 
@@ -100,20 +100,13 @@ impl<R: Read> ByteStream for Gzip<'_, R> {
         while self.inflate.output().is_empty() {
             match self.state {
                 State::Data => {
-                    let input = self.source.fill()?;
-                    let at_end = input.is_empty();
-                    let (used, status) = self.inflate.step(input)?;
-                    self.source.consume(used);
+                    let ended = self.inflate.read_from(&mut self.source)?;
                     let output = self.inflate.output();
                     self.checksum.update(output);
                     self.length = self.length.wrapping_add(output.len() as u32);
-                    match status {
-                        Status::Done => {
-                            self.source.unread(self.inflate.unused_bytes());
-                            self.state = State::Trailer;
-                        }
-                        Status::NeedInput if at_end => return Err(truncated()),
-                        Status::NeedInput | Status::OutputFull => {}
+                    if ended {
+                        self.source.unread(self.inflate.unused_bytes());
+                        self.state = State::Trailer;
                     }
                 }
                 State::Trailer => {
@@ -134,8 +127,8 @@ impl<R: Read> ByteStream for Gzip<'_, R> {
         self.inflate.consume(count);
     }
 
-    fn report(&mut self) -> Result<(), Error> {
-        self.source.report()
+    fn show_progress(&mut self) -> Result<(), Error> {
+        self.source.show_progress()
     }
 }
 

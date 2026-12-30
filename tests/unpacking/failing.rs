@@ -9,7 +9,7 @@ use justzip::{Error, Options, unpack_gz, unpack_tar, unpack_tar_gz};
 
 use crate::common::{Entry, Tar, TempDir, at, bytes, fixture, list, modified, options, try_unpack};
 
-fn content(size: usize) -> String {
+pub fn content(size: usize) -> String {
     (0..size)
         .map(|i| char::from(b'a' + (i % 26) as u8))
         .collect()
@@ -105,7 +105,7 @@ fn a_read_that_was_interrupted_is_tried_again() {
     unpack_gz(archive, temp.join("out"), options()).unwrap();
 }
 
-fn stop_after(calls: u32) -> impl FnMut(u64) -> ControlFlow<()> {
+pub fn stop_after(calls: u32) -> impl FnMut(u64) -> ControlFlow<()> {
     let mut left = calls;
     move |_| {
         if left == 0 {

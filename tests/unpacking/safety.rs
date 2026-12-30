@@ -4,7 +4,7 @@ use justzip::{Error, Limit, Limits, Options, SkipReason, unpack_gz, unpack_tar, 
 
 use crate::common::{Entry, Tar, TempDir, fixture, list, options, skipped, try_unpack, unpack};
 
-const PATHS_THAT_LEAVE: &[&str] = &[
+pub const PATHS_THAT_LEAVE: &[&str] = &[
     "../evil",
     "..",
     "a/../../evil",
@@ -513,7 +513,7 @@ fn a_destination_that_exists_is_left_as_it_is() {
     assert_eq!(fs::read(temp.join("file")).unwrap(), b"mine");
 }
 
-fn limited(max_bytes: u64, max_files: u64) -> Options<'static> {
+pub fn limited(max_bytes: u64, max_files: u64) -> Options<'static> {
     Options::new(Limits {
         max_bytes,
         max_files,

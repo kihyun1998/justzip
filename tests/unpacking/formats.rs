@@ -2,13 +2,13 @@ use std::fs::{self, File};
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
-use justzip::{Error, GzContent, inspect_gz, unpack_gz, unpack_tar, unpack_tar_gz};
+use justzip::{Error, GzContent, Report, inspect_gz, unpack_gz, unpack_tar, unpack_tar_gz};
 
 use crate::common::{Entry, Tar, TempDir, at, bytes, fixture, list, modified, options, unpack};
 
-const TREE_TIME: u64 = 981_173_106;
+pub const TREE_TIME: u64 = 981_173_106;
 
-fn big() -> Vec<u8> {
+pub fn big() -> Vec<u8> {
     (0..100_000u64).map(|i| (i * i / 7 % 251) as u8).collect()
 }
 
@@ -76,7 +76,7 @@ fn a_gz_file_is_recognised_by_its_content_not_its_name() {
     }
 }
 
-fn damaged(result: Result<justzip::Report, Error>) -> bool {
+fn damaged(result: Result<Report, Error>) -> bool {
     matches!(result, Err(Error::Damaged { .. }))
 }
 
@@ -130,7 +130,7 @@ fn zeros_after_a_gz_file_are_ignored_and_anything_else_is_damage() {
     assert!(damaged(unpack_gz(&gz[..], temp.join("out"), options())));
 }
 
-fn check_tree(dest: &Path, korean: &str) {
+pub fn check_tree(dest: &Path, korean: &str) {
     let long_dir = format!("tree/{}/{}/", "d".repeat(60), "e".repeat(60));
     let long_file = format!("{long_dir}{}", "f".repeat(70));
     let mut expected = vec![
@@ -175,7 +175,7 @@ fn check_tree(dest: &Path, korean: &str) {
     }
 }
 
-fn check_permissions(dest: &Path) {
+pub fn check_permissions(dest: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -322,6 +322,13 @@ fn a_hard_link_that_records_a_size_may_or_may_not_have_data() {
     }
 }
 
+fn converted(report: &Report) -> Vec<(String, u8)> {
+    let converted = report.converted().iter();
+    converted
+        .map(|entry| (entry.name().to_string(), entry.type_flag()))
+        .collect()
+}
+
 #[test]
 fn an_entry_of_an_unknown_type_unpacks_as_a_regular_file() {
     let temp = TempDir::new();
@@ -339,10 +346,35 @@ fn an_entry_of_an_unknown_type_unpacks_as_a_regular_file() {
         .file("after", "x");
     let report = unpack(tar, &dest);
     assert!(report.skipped().is_empty(), "{report:?}");
+    assert_eq!(
+        converted(&report),
+        [("data".into(), b'Q'), ("empty".into(), b'~')]
+    );
     assert_eq!(list(&dest), ["after", "data", "empty", "folder/"]);
     assert_eq!(fs::read(dest.join("data")).unwrap(), [1; 700]);
     assert_eq!(fs::read(dest.join("empty")).unwrap(), b"");
     assert_eq!(modified(&dest.join("data")), at(1_000_000_000));
+}
+
+#[test]
+fn only_what_is_there_at_the_end_is_reported_as_converted() {
+    let temp = TempDir::new();
+    let entry = |kind, path| Entry {
+        kind,
+        path,
+        ..Entry::default()
+    };
+    let tar = Tar::new()
+        .entry(entry(b'Q', b"replaced"))
+        .file("replaced", "x")
+        .file("again", "x")
+        .entry(entry(b'Q', b"again"))
+        .file("folder/file", "x")
+        .entry(entry(b'Q', b"folder"))
+        .entry(entry(b'\0', b"old"))
+        .entry(entry(b'7', b"contiguous"));
+    let report = unpack(tar, &temp.join("out"));
+    assert_eq!(converted(&report), [("again".into(), b'Q')]);
 }
 
 #[test]

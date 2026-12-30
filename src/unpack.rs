@@ -1,13 +1,15 @@
-use std::io::Read;
+use std::io::{Read, Seek};
 use std::path::Path;
 use std::time::SystemTime;
 
-use crate::destination::{Folder, SingleFile};
+use crate::destination::{Budget, Folder, SingleFile};
+use crate::encoding::NameReader;
 use crate::gzip::Gzip;
 use crate::options::Progress;
 use crate::stream::{ByteStream, Source};
 use crate::tar::{self, Entry, Kind, Piece, Tar};
-use crate::{EntryName, Error, Options, Report};
+use crate::zip::{self, Zip};
+use crate::{EntryName, Error, Limits, Options, Report, SkipReason, Skipped};
 
 const ZEROS_AT_ONCE: u64 = 1024 * 1024;
 
@@ -86,16 +88,8 @@ fn copy_single(
     file: &mut SingleFile,
 ) -> Result<Option<SystemTime>, Error> {
     let mut gzip = Gzip::new(archive, progress)?;
-    loop {
-        let bytes = gzip.fill()?;
-        if bytes.is_empty() {
-            return Ok(gzip.header().modified);
-        }
-        file.write(bytes)?;
-        let count = bytes.len();
-        gzip.consume(count);
-        gzip.report()?;
-    }
+    copy(&mut gzip, |bytes| file.write(bytes))?;
+    Ok(gzip.header().modified)
 }
 
 /// Unpacks a tar.gz into the new folder `dest`.
@@ -115,11 +109,17 @@ pub fn unpack_tar_gz(
     dest: impl AsRef<Path>,
     options: Options<'_>,
 ) -> Result<Report, Error> {
-    unpack_into_folder(dest.as_ref(), options, |progress, folder| {
-        let mut tar = Tar::new(Gzip::new(archive, progress)?);
-        unpack_entries(&mut tar, folder)?;
-        tar.drain()
-    })
+    let mut names = NameReader::new(options.decode_name);
+    unpack_into_folder(
+        dest.as_ref(),
+        options.limits,
+        options.keep_completed_files,
+        |folder| {
+            let mut tar = Tar::new(Gzip::new(archive, options.progress)?);
+            unpack_tar_entries(&mut tar, &mut names, folder)?;
+            tar.drain()
+        },
+    )
 }
 
 /// Unpacks a tar into the new folder `dest`, as [`unpack_tar_gz`] does.
@@ -135,24 +135,181 @@ pub fn unpack_tar(
     dest: impl AsRef<Path>,
     options: Options<'_>,
 ) -> Result<Report, Error> {
-    unpack_into_folder(dest.as_ref(), options, |progress, folder| {
-        unpack_entries(&mut Tar::new(Source::new(archive, progress)), folder)
-    })
+    let mut names = NameReader::new(options.decode_name);
+    unpack_into_folder(
+        dest.as_ref(),
+        options.limits,
+        options.keep_completed_files,
+        |folder| {
+            let mut tar = Tar::new(Source::new(archive, options.progress));
+            unpack_tar_entries(&mut tar, &mut names, folder)
+        },
+    )
 }
 
-fn unpack_into_folder<'a>(
-    dest: &Path,
-    options: Options<'a>,
-    unpack: impl FnOnce(Option<Progress<'a>>, &mut Folder) -> Result<(), Error>,
+/// Unpacks a zip into the new folder `dest`.
+///
+/// It reads content that is stored, or compressed with DEFLATE or Deflate64.
+/// `archive` is read from its start, wherever its position is.
+///
+/// The names, sizes and methods of all entries are checked before anything is
+/// written. Names that are not UTF-8 go to the app's decoder
+/// ([`Options::decode_names`]), and without one are read as code page 437.
+///
+/// Modification times and permissions are restored as [`unpack_tar_gz`] does,
+/// where the zip holds them. Some programs, Windows Explorer among them, store
+/// only the local time of the computer that made the zip, without its time
+/// zone. Such a time is taken for UTC, so it is off by that zone's offset.
+///
+/// # Errors
+///
+/// Before anything is written: [`Error::PasswordRequired`] and
+/// [`Error::UnsupportedEntries`] with a list of the entries that cannot be
+/// unpacked, unless [`Options::skip_unreadable_entries`] is set, and
+/// [`Error::UnsafePath`]. [`Error::DestinationExists`] where anything is at
+/// `dest` already. After any error `dest` does not exist, unless it did before,
+/// completed files are kept ([`Options::keep_completed_files`]) or the error is
+/// [`Error::LeftBehind`].
+pub fn unpack_zip(
+    archive: impl Read + Seek,
+    dest: impl AsRef<Path>,
+    options: Options<'_>,
 ) -> Result<Report, Error> {
-    let mut folder = Folder::create(dest, options.limits, options.keep_completed_files)?;
-    match unpack(options.progress, &mut folder) {
+    let mut names = NameReader::new(options.decode_name);
+    let mut zip = Zip::new(archive, options.progress)?;
+    let mut check = ZipCheck::new(options.limits, options.skip_unreadable_entries);
+    let entries = zip.entries(&mut names, |entry| check.entry(entry))?;
+    check.finish()?;
+    unpack_into_folder(
+        dest.as_ref(),
+        options.limits,
+        options.keep_completed_files,
+        |folder| unpack_zip_entries(&mut zip, &entries, &mut names, folder),
+    )
+}
+
+struct ZipCheck {
+    budget: Budget,
+    has_top_folder: bool,
+    skip_unreadable_entries: bool,
+    encrypted: Vec<EntryName>,
+    unsupported: Vec<Skipped>,
+}
+
+impl ZipCheck {
+    fn new(limits: Limits, skip_unreadable_entries: bool) -> Self {
+        Self {
+            budget: Budget::new(limits),
+            has_top_folder: false,
+            skip_unreadable_entries,
+            encrypted: Vec::new(),
+            unsupported: Vec::new(),
+        }
+    }
+
+    fn entry(&mut self, entry: &zip::Entry) -> Result<(), Error> {
+        let mut local = self.budget.check_and_count(&entry.path)?;
+        if entry.kind == zip::Kind::File {
+            local = local.of_a_file()?;
+        }
+        if local.names.is_empty() && std::mem::replace(&mut self.has_top_folder, true) {
+            self.budget.take_file()?;
+        }
+        let Some(reason) = entry.obstacle.filter(|_| !self.skip_unreadable_entries) else {
+            return Ok(());
+        };
+        let name = EntryName::new(&*entry.path);
+        if reason == SkipReason::PasswordRequired {
+            self.encrypted.push(name);
+        } else {
+            self.unsupported.push(Skipped { name, reason });
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<(), Error> {
+        if !self.encrypted.is_empty() {
+            return Err(Error::PasswordRequired {
+                entries: self.encrypted,
+            });
+        }
+        if !self.unsupported.is_empty() {
+            return Err(Error::UnsupportedEntries {
+                entries: self.unsupported,
+            });
+        }
+        Ok(())
+    }
+}
+
+fn unpack_zip_entries<R: Read + Seek>(
+    zip: &mut Zip<'_, R>,
+    entries: &[zip::Entry],
+    names: &mut NameReader<'_>,
+    folder: &mut Folder,
+) -> Result<(), Error> {
+    for entry in entries {
+        let zip::Entry {
+            path,
+            kind,
+            mode,
+            modified,
+            obstacle,
+            ..
+        } = entry;
+        match (obstacle, kind) {
+            (Some(reason), _) => folder.skip_entry(path, *reason)?,
+            (None, zip::Kind::File) => {
+                if folder.begin_file(path, *mode, *modified, None)? {
+                    copy(&mut zip.content(entry)?, |bytes| folder.write(bytes))?;
+                    folder.end_file()?;
+                }
+            }
+            (None, zip::Kind::Folder) => folder.folder(path, *mode, *modified)?,
+            (None, zip::Kind::SymbolicLink) => {
+                folder.symbolic_link(path, &zip.link_target(entry, names)?)?;
+            }
+            (None, zip::Kind::Special) => folder.skip_entry(path, SkipReason::Special)?,
+        }
+        zip.show_progress()?;
+    }
+    folder.finish(|| zip.show_progress())
+}
+
+fn copy(
+    from: &mut impl ByteStream,
+    mut write: impl FnMut(&[u8]) -> Result<(), Error>,
+) -> Result<(), Error> {
+    loop {
+        let bytes = from.fill()?;
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        write(bytes)?;
+        let count = bytes.len();
+        from.consume(count);
+        from.show_progress()?;
+    }
+}
+
+fn unpack_into_folder(
+    dest: &Path,
+    limits: Limits,
+    keep_completed_files: bool,
+    unpack: impl FnOnce(&mut Folder) -> Result<(), Error>,
+) -> Result<Report, Error> {
+    let mut folder = Folder::create(dest, limits, keep_completed_files)?;
+    match unpack(&mut folder) {
         Ok(()) => Ok(folder.into_report()),
         Err(error) => Err(folder.abandon(error)),
     }
 }
 
-fn unpack_entries<S: ByteStream>(tar: &mut Tar<S>, folder: &mut Folder) -> Result<(), Error> {
+fn unpack_tar_entries<S: ByteStream>(
+    tar: &mut Tar<S>,
+    names: &mut NameReader<'_>,
+    folder: &mut Folder,
+) -> Result<(), Error> {
     while let Some(Entry {
         path,
         kind,
@@ -160,24 +317,27 @@ fn unpack_entries<S: ByteStream>(tar: &mut Tar<S>, folder: &mut Folder) -> Resul
         modified,
     }) = tar.next_entry()?
     {
+        let path = names.tar_name(path);
         match kind {
-            Kind::File => {
-                if folder.begin_file(&path, mode, modified)? {
-                    copy_content(tar, folder)?;
+            Kind::File { unknown_type } => {
+                if folder.begin_file(&path, mode, modified, unknown_type)? {
+                    copy_tar_content(tar, folder)?;
                     folder.end_file()?;
                 }
             }
             Kind::Folder => folder.folder(&path, mode, modified)?,
-            Kind::SymbolicLink { target } => folder.symbolic_link(&path, &target)?,
-            Kind::HardLink { target } => folder.hard_link(&path, &target)?,
-            Kind::Special => folder.special(&path)?,
+            Kind::SymbolicLink { target } => {
+                folder.symbolic_link(&path, &names.tar_name(target))?;
+            }
+            Kind::HardLink { target } => folder.hard_link(&path, &names.tar_name(target))?,
+            Kind::Special => folder.skip_entry(&path, SkipReason::Special)?,
         }
-        tar.report()?;
+        tar.show_progress()?;
     }
-    folder.finish(|| tar.report())
+    folder.finish(|| tar.show_progress())
 }
 
-fn copy_content<S: ByteStream>(tar: &mut Tar<S>, folder: &mut Folder) -> Result<(), Error> {
+fn copy_tar_content<S: ByteStream>(tar: &mut Tar<S>, folder: &mut Folder) -> Result<(), Error> {
     loop {
         match tar.piece()? {
             Piece::Data(bytes) => {
@@ -192,6 +352,6 @@ fn copy_content<S: ByteStream>(tar: &mut Tar<S>, folder: &mut Folder) -> Result<
             }
             Piece::End => return Ok(()),
         }
-        tar.report()?;
+        tar.show_progress()?;
     }
 }

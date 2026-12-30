@@ -1,10 +1,10 @@
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime};
 
-use justzip::{Error, Limits, Options, Report, SkipReason, unpack_tar};
+use justzip::{Error, Limits, Options, Report, SkipReason, unpack_tar, unpack_zip};
 
 const PREFIX: &str = "justzip-test-";
 
@@ -222,4 +222,179 @@ pub fn bytes(name: &str) -> Vec<u8> {
     let mut bytes = Vec::new();
     fixture(name).read_to_end(&mut bytes).unwrap();
     bytes
+}
+
+/// A zip written field by field, after sections 4.3.7, 4.3.12 and 4.3.16 of
+/// PKWARE's APPNOTE.
+#[derive(Clone, Default)]
+pub struct Zip {
+    data: Vec<u8>,
+    directory: Vec<u8>,
+    count: u64,
+}
+
+pub struct ZipEntry<'e> {
+    pub path: &'e [u8],
+    pub content: &'e [u8],
+    pub host: u8,
+    pub flags: u16,
+    pub method: u16,
+    pub time: u16,
+    pub date: u16,
+    pub checksum: Option<u32>,
+    pub stored_size: Option<u32>,
+    pub size: Option<u32>,
+    pub attributes: u32,
+    pub offset: Option<u32>,
+    pub extra: &'e [u8],
+}
+
+pub const DOS: u8 = 0;
+pub const UNIX: u8 = 3;
+
+impl Default for ZipEntry<'_> {
+    fn default() -> Self {
+        Self {
+            path: b"",
+            content: b"",
+            host: DOS,
+            flags: 0,
+            method: 0,
+            time: 0,
+            date: 0x0021,
+            checksum: None,
+            stored_size: None,
+            size: None,
+            attributes: 0,
+            offset: None,
+            extra: b"",
+        }
+    }
+}
+
+impl Zip {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn file(self, path: &str, content: &str) -> Self {
+        let (path, content) = (path.as_bytes(), content.as_bytes());
+        self.entry(ZipEntry {
+            path,
+            content,
+            ..ZipEntry::default()
+        })
+    }
+
+    pub fn unix(self, path: &str, mode: u32, content: &str) -> Self {
+        let (path, content) = (path.as_bytes(), content.as_bytes());
+        self.entry(ZipEntry {
+            path,
+            content,
+            host: UNIX,
+            attributes: mode << 16,
+            ..ZipEntry::default()
+        })
+    }
+
+    pub fn symlink(self, path: &str, target: &str) -> Self {
+        self.unix(path, 0o120_777, target)
+    }
+
+    pub fn entry(mut self, entry: ZipEntry<'_>) -> Self {
+        let offset = self.data.len() as u32;
+        let length = entry.content.len() as u32;
+        let mut common = Vec::new();
+        for field in [entry.flags, entry.method, entry.time, entry.date] {
+            common.extend_from_slice(&field.to_le_bytes());
+        }
+        for field in [
+            entry.checksum.unwrap_or_else(|| crc32(entry.content)),
+            entry.stored_size.unwrap_or(length),
+            entry.size.unwrap_or(length),
+        ] {
+            common.extend_from_slice(&field.to_le_bytes());
+        }
+        common.extend_from_slice(&(entry.path.len() as u16).to_le_bytes());
+
+        self.data.extend_from_slice(b"PK\x03\x04\x14\0");
+        self.data.extend_from_slice(&common);
+        self.data.extend_from_slice(&[0; 2]);
+        self.data.extend_from_slice(entry.path);
+        self.data.extend_from_slice(entry.content);
+
+        self.directory.extend_from_slice(b"PK\x01\x02\x14");
+        self.directory.extend_from_slice(&[entry.host, 20, 0]);
+        self.directory.extend_from_slice(&common);
+        let extra = entry.extra.len() as u16;
+        self.directory.extend_from_slice(&extra.to_le_bytes());
+        self.directory.extend_from_slice(&[0; 6]);
+        for field in [entry.attributes, entry.offset.unwrap_or(offset)] {
+            self.directory.extend_from_slice(&field.to_le_bytes());
+        }
+        self.directory.extend_from_slice(entry.path);
+        self.directory.extend_from_slice(entry.extra);
+        self.count += 1;
+        self
+    }
+
+    pub fn finish(self) -> Vec<u8> {
+        let count = self.count as u16;
+        let (size, offset) = (self.directory.len() as u32, self.data.len() as u32);
+        self.end(|zip| {
+            zip.extend_from_slice(b"PK\x05\x06\0\0\0\0");
+            for _ in 0..2 {
+                zip.extend_from_slice(&count.to_le_bytes());
+            }
+            for field in [size, offset] {
+                zip.extend_from_slice(&field.to_le_bytes());
+            }
+            zip.extend_from_slice(&[0; 2]);
+        })
+    }
+
+    pub fn end(self, end: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+        let mut zip = [self.data, self.directory].concat();
+        end(&mut zip);
+        zip
+    }
+
+    /// Ends the zip with the records of sections 4.3.14 and 4.3.15, where the
+    /// plain end record holds none of the numbers.
+    pub fn finish_zip64(self, version_needed: u8, extension: &[u8]) -> Vec<u8> {
+        let count = self.count;
+        let (size, offset) = (self.directory.len() as u64, self.data.len() as u64);
+        self.end(|zip| {
+            let at = zip.len() as u64;
+            zip.extend_from_slice(b"PK\x06\x06");
+            zip.extend_from_slice(&(44 + extension.len() as u64).to_le_bytes());
+            zip.extend_from_slice(&[45, 0, version_needed, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            for field in [count, count, size, offset] {
+                zip.extend_from_slice(&field.to_le_bytes());
+            }
+            zip.extend_from_slice(extension);
+            zip.extend_from_slice(b"PK\x06\x07\0\0\0\0");
+            zip.extend_from_slice(&at.to_le_bytes());
+            zip.extend_from_slice(b"\x01\0\0\0PK\x05\x06\0\0\0\0");
+            zip.extend_from_slice(&[0xff; 12]);
+            zip.extend_from_slice(&[0; 2]);
+        })
+    }
+}
+
+pub fn extra(id: u16, data: &[u8]) -> Vec<u8> {
+    let length = data.len() as u16;
+    [&id.to_le_bytes(), &length.to_le_bytes(), data].concat()
+}
+
+pub fn crc32(bytes: &[u8]) -> u32 {
+    !bytes.iter().fold(!0, |crc, &byte| {
+        (0..8).fold(crc ^ u32::from(byte), |crc, _| {
+            (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg())
+        })
+    })
+}
+
+pub fn try_unpack_zip(zip: &[u8], dest: &Path, options: Options<'_>) -> Result<Report, Error> {
+    unpack_zip(Cursor::new(zip), dest, options)
 }

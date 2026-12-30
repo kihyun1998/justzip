@@ -1,25 +1,32 @@
+mod file;
+mod system;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
-use std::fs::{self, File, Metadata, OpenOptions};
-use std::io::{self, Write};
+use std::fs::{self, Metadata};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
+
+pub(crate) use file::SingleFile;
+use file::{PartialFile, Remains, after_cleaning_up, creation_error};
+use system::{
+    lead_to_folder, make_folder, make_link, remove_leaf, remove_tree, retry, set_folder_time,
+};
 
 use crate::name::{self, LocalPath, MAX_PATH, Step};
-use crate::{EntryName, Error, Limit, Limits, Renamed, Report, SkipReason, Skipped};
+use crate::{Converted, EntryName, Error, Limit, Limits, Renamed, Report, SkipReason, Skipped};
 
 /// The most links followed on the way to one file, as many as Linux follows.
 const MAX_LINKS: u32 = 40;
 
-static ZEROS: [u8; 64 * 1024] = [0; 64 * 1024];
-
-struct Budget {
+pub(crate) struct Budget {
     bytes: u64,
     files: u64,
 }
 
 impl Budget {
-    fn new(limits: Limits) -> Self {
+    pub(crate) fn new(limits: Limits) -> Self {
         Self {
             bytes: limits.max_bytes,
             files: limits.max_files,
@@ -33,125 +40,19 @@ impl Budget {
         Ok(())
     }
 
-    fn take_file(&mut self) -> Result<(), Error> {
+    pub(crate) fn take_file(&mut self) -> Result<(), Error> {
         self.files = self.files.checked_sub(1).ok_or(Error::LimitReached {
             limit: Limit::Files,
         })?;
         Ok(())
     }
-}
 
-struct Remains {
-    path: PathBuf,
-    source: io::Error,
-}
-
-fn after_cleaning_up(cause: Error, removed: Result<(), Remains>) -> Error {
-    match removed {
-        Ok(()) => cause,
-        Err(Remains { path, source }) => Error::LeftBehind {
-            cause: Box::new(cause),
-            path,
-            source,
-        },
-    }
-}
-
-struct PartialFile {
-    file: Option<File>,
-    path: PathBuf,
-}
-
-impl PartialFile {
-    fn create(path: PathBuf, mode: Option<u32>) -> io::Result<Self> {
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        if let Some(mode) = mode {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(permissions(mode) | 0o600);
+    pub(crate) fn check_and_count(&mut self, path: &[u8]) -> Result<LocalPath, Error> {
+        let local = name::local_path(path)?;
+        if !local.names.is_empty() {
+            self.take_file()?;
         }
-        #[cfg(not(unix))]
-        let _ = mode;
-        Ok(Self {
-            file: Some(options.open(&path)?),
-            path,
-        })
-    }
-
-    fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
-        let file = self.file.as_mut().expect("the file is open");
-        file.write_all(bytes)
-    }
-
-    fn write_zeros(&mut self, mut count: u64) -> io::Result<()> {
-        while count > 0 {
-            let now = count.min(ZEROS.len() as u64);
-            self.write(&ZEROS[..now as usize])?;
-            count -= now;
-        }
-        Ok(())
-    }
-
-    fn finish(mut self, modified: Option<SystemTime>) {
-        if let (Some(file), Some(modified)) = (self.file.take(), modified) {
-            let _ = file.set_modified(modified);
-        }
-    }
-
-    fn remove(mut self) -> Result<(), Remains> {
-        self.file = None;
-        retry(|| fs::remove_file(&self.path)).map_err(|source| Remains {
-            path: self.path.clone(),
-            source,
-        })
-    }
-}
-
-impl Drop for PartialFile {
-    fn drop(&mut self) {
-        if self.file.take().is_some() {
-            let _ = retry(|| fs::remove_file(&self.path));
-        }
-    }
-}
-
-pub(crate) struct SingleFile {
-    partial: PartialFile,
-    budget: Budget,
-}
-
-impl SingleFile {
-    pub(crate) fn create(dest: &Path, limits: Limits) -> Result<Self, Error> {
-        let mut budget = Budget::new(limits);
-        let partial = PartialFile::create(dest.to_path_buf(), None)
-            .map_err(|error| creation_error(dest, error))?;
-        budget.take_file()?;
-        Ok(Self { partial, budget })
-    }
-
-    pub(crate) fn write(&mut self, bytes: &[u8]) -> Result<(), Error> {
-        self.budget.take_bytes(bytes.len() as u64)?;
-        Ok(self.partial.write(bytes)?)
-    }
-
-    pub(crate) fn finish(self, modified: Option<SystemTime>) -> Report {
-        self.partial.finish(modified);
-        Report::default()
-    }
-
-    pub(crate) fn abandon(self, cause: Error) -> Error {
-        after_cleaning_up(cause, self.partial.remove())
-    }
-}
-
-fn creation_error(dest: &Path, error: io::Error) -> Error {
-    if fs::symlink_metadata(dest).is_ok() {
-        Error::DestinationExists {
-            path: dest.to_path_buf(),
-        }
-    } else {
-        Error::Io(error)
+        Ok(local)
     }
 }
 
@@ -164,6 +65,7 @@ pub(crate) struct Folder {
     completed: bool,
     made: HashMap<PathBuf, Vec<u8>>,
     renamed: BTreeMap<PathBuf, Renamed>,
+    converted: BTreeMap<PathBuf, Converted>,
     links: BTreeMap<PathBuf, Link>,
     refused_links: HashSet<PathBuf>,
     folder_times: HashMap<PathBuf, SystemTime>,
@@ -175,6 +77,7 @@ struct CurrentFile {
     partial: PartialFile,
     place: Place,
     modified: Option<SystemTime>,
+    unknown_type: Option<u8>,
 }
 
 struct Link {
@@ -232,6 +135,7 @@ impl Folder {
             completed: false,
             made: HashMap::new(),
             renamed: BTreeMap::new(),
+            converted: BTreeMap::new(),
             links: BTreeMap::new(),
             refused_links: HashSet::new(),
             folder_times: HashMap::new(),
@@ -245,20 +149,19 @@ impl Folder {
         path: &[u8],
         mode: Option<u32>,
         modified: Option<SystemTime>,
+        unknown_type: Option<u8>,
     ) -> Result<bool, Error> {
-        let local = self.check(path)?;
-        if local.names.is_empty() {
-            return Err(Error::damaged("a file has no name"));
-        }
+        let local = self.budget.check_and_count(path)?.of_a_file()?;
         let place = self.place(path, local);
         let Some(place) = self.unless_skipped(path, place)? else {
             return Ok(false);
         };
-        let partial = PartialFile::create(self.root.join(self.writing_path(&place)?), mode)?;
+        let partial = PartialFile::create(self.writing_path(&place)?, mode)?;
         self.current = Some(CurrentFile {
             partial,
             place,
             modified,
+            unknown_type,
         });
         Ok(true)
     }
@@ -286,10 +189,19 @@ impl Folder {
             partial,
             place,
             modified,
+            unknown_type,
         } = self.current.take().expect("a file was started");
-        let written = partial.path.clone();
+        let written = partial.path().to_path_buf();
         partial.finish(modified);
-        self.settle(&written, place)
+        let converted = unknown_type.map(|type_flag| Converted {
+            name: place.name.clone(),
+            type_flag,
+        });
+        let path = place.path.clone();
+        self.settle(&written, place)?;
+        self.converted
+            .extend(converted.map(|converted| (path, converted)));
+        Ok(())
     }
 
     pub(crate) fn folder(
@@ -298,7 +210,7 @@ impl Folder {
         mode: Option<u32>,
         modified: Option<SystemTime>,
     ) -> Result<(), Error> {
-        let local = self.check(path)?;
+        let local = self.budget.check_and_count(path)?;
         let folder = self.find_or_make_folder(path, local, mode);
         if let (Some(folder), Some(modified)) = (self.unless_skipped(path, folder)?, modified) {
             self.folder_times.insert(folder, modified);
@@ -319,7 +231,7 @@ impl Folder {
         };
         if found.as_ref().is_some_and(Metadata::is_dir) {
             #[cfg(unix)]
-            self.narrow_permissions(&folder, mode)?;
+            system::narrow_permissions(&self.root.join(&folder), mode)?;
             return Ok(folder);
         }
         let place = self.claim(path, local, folder, found)?;
@@ -333,7 +245,7 @@ impl Folder {
     }
 
     pub(crate) fn symbolic_link(&mut self, path: &[u8], target: &[u8]) -> Result<(), Error> {
-        let local = self.check(path)?;
+        let local = self.budget.check_and_count(path)?;
         let made = self
             .place(path, local)
             .and_then(|place| self.make_symbolic_link(place, target));
@@ -341,7 +253,7 @@ impl Folder {
     }
 
     pub(crate) fn hard_link(&mut self, path: &[u8], target: &[u8]) -> Result<(), Error> {
-        let local = self.check(path)?;
+        let local = self.budget.check_and_count(path)?;
         let made = self
             .place(path, local)
             .and_then(|place| self.make_hard_link(place, target));
@@ -352,16 +264,16 @@ impl Folder {
         if target.is_empty() || target.len() > MAX_PATH {
             return Err(Refusal::Skip(SkipReason::LinkRefused));
         }
-        name::target_steps(target).ok_or_else(|| self.refuse_link(place))
+        name::target_steps(target).ok_or_else(|| self.refuse_leading_outside(place))
     }
 
     fn make_symbolic_link(&mut self, place: Place, target: &[u8]) -> Result<(), Refusal> {
         let steps = self.target_steps(&place, target)?;
         self.resolve(&parent_of(&place.path), steps.clone(), Walk::LinkTarget)
-            .map_err(link_refused)?
-            .ok_or_else(|| self.refuse_link(&place))?;
-        let written = self.root.join(self.writing_path(&place)?);
-        make_link(&name::link_text(target, &steps), &written, false).map_err(link_refused)?;
+            .map_err(refused_by_system)?
+            .ok_or_else(|| self.refuse_leading_outside(&place))?;
+        let written = self.writing_path(&place)?;
+        make_link(&name::link_text(target, &steps), &written, false).map_err(refused_by_system)?;
         let link = Link {
             name: place.name.clone(),
             target: target.to_vec(),
@@ -376,8 +288,8 @@ impl Folder {
         let steps = self.target_steps(&place, target)?;
         let found = self
             .resolve(Path::new(""), steps, Walk::HardLinkTarget)
-            .map_err(link_refused)?
-            .ok_or_else(|| self.refuse_link(&place))?;
+            .map_err(refused_by_system)?
+            .ok_or_else(|| self.refuse_leading_outside(&place))?;
         if let Some(link) = self.links.get(&found) {
             let target = link.target.clone();
             return self.make_symbolic_link(place, &target);
@@ -389,30 +301,32 @@ impl Folder {
         {
             return Err(Refusal::Skip(SkipReason::LinkRefused));
         }
-        let written = self.root.join(self.writing_path(&place)?);
-        fs::hard_link(self.root.join(found), &written).map_err(link_refused)?;
+        let written = self.writing_path(&place)?;
+        fs::hard_link(self.root.join(found), &written).map_err(refused_by_system)?;
         Ok(self.settle(&written, place)?)
     }
 
-    pub(crate) fn special(&mut self, path: &[u8]) -> Result<(), Error> {
-        self.check(path)?;
-        self.skip(EntryName::new(path), SkipReason::Special);
+    pub(crate) fn skip_entry(&mut self, path: &[u8], reason: SkipReason) -> Result<(), Error> {
+        self.budget.check_and_count(path)?;
+        self.skip(EntryName::new(path), reason);
         Ok(())
     }
 
     pub(crate) fn finish(
         &mut self,
-        mut report: impl FnMut() -> Result<(), Error>,
+        mut show_progress: impl FnMut() -> Result<(), Error>,
     ) -> Result<(), Error> {
         let mut outside = Vec::new();
         for path in self.links.keys() {
-            report()?;
+            show_progress()?;
             match self.follow(path)? {
                 None => outside.push(path.clone()),
-                #[cfg(windows)]
-                Some(target) => self.lead_to_folder(path, &target)?,
-                #[cfg(not(windows))]
-                Some(_) => {}
+                Some(target) => {
+                    if cfg!(windows) && self.metadata(&target)?.is_some_and(|found| found.is_dir())
+                    {
+                        lead_to_folder(&self.root.join(path))?;
+                    }
+                }
             }
         }
         for path in outside {
@@ -430,6 +344,7 @@ impl Folder {
     pub(crate) fn into_report(mut self) -> Report {
         self.closed = true;
         self.report.renamed = std::mem::take(&mut self.renamed).into_values().collect();
+        self.report.converted = std::mem::take(&mut self.converted).into_values().collect();
         std::mem::take(&mut self.report)
     }
 
@@ -450,19 +365,6 @@ impl Folder {
             path: self.root.clone(),
             source,
         })
-    }
-
-    fn check(&mut self, path: &[u8]) -> Result<LocalPath, Error> {
-        if path.len() > MAX_PATH {
-            return Err(Error::unsupported("a path over 4096 bytes"));
-        }
-        let local = name::local_path(path).ok_or_else(|| Error::UnsafePath {
-            name: EntryName::new(path),
-        })?;
-        if !local.names.is_empty() {
-            self.budget.take_file()?;
-        }
-        Ok(local)
     }
 
     fn unless_skipped<T>(
@@ -523,13 +425,13 @@ impl Folder {
 
     fn writing_path(&self, place: &Place) -> Result<PathBuf, Error> {
         if !place.is_taken {
-            return Ok(place.path.clone());
+            return Ok(self.root.join(&place.path));
         }
         let parent = parent_of(&place.path);
         for number in 0u64.. {
             let spare = parent.join(format!(".justzip-{number}"));
             if self.metadata(&spare)?.is_none() {
-                return Ok(spare);
+                return Ok(self.root.join(spare));
             }
         }
         unreachable!("a folder holds fewer files than there are numbers")
@@ -570,6 +472,7 @@ impl Folder {
         self.made.remove(path);
         self.links.remove(path);
         self.renamed.remove(path);
+        self.converted.remove(path);
         self.folder_times.remove(path);
         Ok(())
     }
@@ -578,7 +481,7 @@ impl Folder {
         self.report.skipped.push(Skipped { name, reason });
     }
 
-    fn refuse_link(&mut self, place: &Place) -> Refusal {
+    fn refuse_leading_outside(&mut self, place: &Place) -> Refusal {
         self.refused_links.insert(place.path.clone());
         Refusal::Skip(SkipReason::LinkOutside)
     }
@@ -660,40 +563,7 @@ impl Folder {
     }
 
     fn metadata(&self, path: &Path) -> io::Result<Option<Metadata>> {
-        match fs::symlink_metadata(self.root.join(path)) {
-            Ok(metadata) => Ok(Some(metadata)),
-            Err(error) => match error.kind() {
-                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => Ok(None),
-                _ => Err(error),
-            },
-        }
-    }
-
-    #[cfg(unix)]
-    fn narrow_permissions(&self, path: &Path, mode: Option<u32>) -> Result<(), Error> {
-        use std::os::unix::fs::PermissionsExt;
-        if let (Some(mode), Some(found)) = (mode, self.metadata(path)?) {
-            let narrowed = found.permissions().mode() & (permissions(mode) | 0o700);
-            fs::set_permissions(self.root.join(path), fs::Permissions::from_mode(narrowed))?;
-        }
-        Ok(())
-    }
-
-    /// Makes a link anew where it leads to a folder. Windows tells links to files
-    /// and links to folders apart, and every link is made for a file at first,
-    /// as what it leads to may come later.
-    #[cfg(windows)]
-    fn lead_to_folder(&self, link: &Path, target: &Path) -> io::Result<()> {
-        let Some(target) = self.metadata(target)? else {
-            return Ok(());
-        };
-        let link = self.root.join(link);
-        if target.is_dir() {
-            let text = fs::read_link(&link)?;
-            remove_leaf(&link)?;
-            make_link(&text, &link, true)?;
-        }
-        Ok(())
+        system::metadata(&self.root.join(path))
     }
 }
 
@@ -709,105 +579,6 @@ fn parent_of(path: &Path) -> PathBuf {
     path.parent().map(Path::to_path_buf).unwrap_or_default()
 }
 
-fn link_refused(_: io::Error) -> Refusal {
+fn refused_by_system(_: io::Error) -> Refusal {
     Refusal::Skip(SkipReason::LinkRefused)
-}
-
-#[cfg(unix)]
-fn permissions(mode: u32) -> u32 {
-    mode & 0o777
-}
-
-fn make_folder(path: &Path, mode: Option<u32>) -> io::Result<()> {
-    #[allow(unused_mut)]
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    if let Some(mode) = mode {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(permissions(mode) | 0o700);
-    }
-    #[cfg(not(unix))]
-    let _ = mode;
-    builder.create(path)
-}
-
-#[cfg(unix)]
-fn make_link(target: &Path, link: &Path, _to_folder: bool) -> io::Result<()> {
-    std::os::unix::fs::symlink(target, link)
-}
-
-#[cfg(windows)]
-fn make_link(target: &Path, link: &Path, to_folder: bool) -> io::Result<()> {
-    if to_folder {
-        std::os::windows::fs::symlink_dir(target, link)
-    } else {
-        std::os::windows::fs::symlink_file(target, link)
-    }
-}
-
-fn set_folder_time(path: &Path, modified: SystemTime) {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
-        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-        options
-            .access_mode(FILE_WRITE_ATTRIBUTES)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
-    }
-    let _ = options
-        .open(path)
-        .and_then(|folder| folder.set_modified(modified));
-}
-
-fn remove_leaf(path: &Path) -> io::Result<()> {
-    if fs::symlink_metadata(path)?.is_dir() {
-        return fs::remove_dir(path);
-    }
-    fs::remove_file(path).or_else(|error| fs::remove_dir(path).map_err(|_| error))
-}
-
-/// Removes a folder and all in it. The standard library holds every folder on
-/// the way down open, so what is nested too deep for that is removed here.
-fn remove_tree(root: &Path) -> io::Result<()> {
-    if fs::remove_dir_all(root).is_ok() {
-        return Ok(());
-    }
-    let mut folders = vec![root.to_path_buf()];
-    let mut next = 0;
-    while let Some(folder) = folders.get(next).cloned() {
-        next += 1;
-        for entry in fs::read_dir(folder)? {
-            let entry = entry?;
-            if entry.file_type()?.is_dir() {
-                folders.push(entry.path());
-            } else {
-                retry(|| remove_leaf(&entry.path()))?;
-            }
-        }
-    }
-    let mut folders = folders.iter().rev();
-    folders.try_for_each(|folder| retry(|| fs::remove_dir(folder)))
-}
-
-/// Tries a removal or a rename again for a while on Windows, where it fails as
-/// long as another program, such as a virus scanner, has the file open.
-fn retry<T>(mut action: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-    const ERROR_ACCESS_DENIED: i32 = 5;
-    const ERROR_SHARING_VIOLATION: i32 = 32;
-    const ERROR_DIR_NOT_EMPTY: i32 = 145;
-    let mut left = if cfg!(windows) { 10 } else { 0 };
-    loop {
-        match action().map_err(|error| (error.raw_os_error(), error)) {
-            Err((Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_DIR_NOT_EMPTY), _))
-                if left > 0 =>
-            {
-                left -= 1;
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            result => return result.map_err(|(_, error)| error),
-        }
-    }
 }

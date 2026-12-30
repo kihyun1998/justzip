@@ -36,3 +36,17 @@ path = "fuzz_targets/tar.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "zip"
+path = "fuzz_targets/zip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "deflate64"
+path = "fuzz_targets/deflate64.rs"
+test = false
+doc = false
+bench = false

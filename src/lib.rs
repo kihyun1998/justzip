@@ -1,4 +1,4 @@
-//! Unpacks tar, tar.gz and gz archives into a new folder or file, without
+//! Unpacks zip, tar, tar.gz and gz archives into a new folder or file, without
 //! trusting what they hold.
 //!
 //! * Nothing is written outside the destination, and nothing that existed is
@@ -6,8 +6,8 @@
 //! * The app sets how much an archive may unpack to.
 //! * After a failure, or a stop the app asked for, what was made is removed.
 //!
-//! A tar goes into a folder and a single gz file into a file, so an app that
-//! was given a gz file asks [`inspect_gz`] which of the two it is before it
+//! A zip or a tar goes into a folder and a single gz file into a file. An app
+//! that was given a gz file asks [`inspect_gz`] whether it holds a tar before it
 //! chooses a destination:
 //!
 //! ```no_run
@@ -38,6 +38,7 @@
 mod crc32;
 mod deflate;
 mod destination;
+mod encoding;
 mod error;
 #[cfg(fuzzing)]
 #[doc(hidden)]
@@ -49,9 +50,11 @@ mod options;
 mod report;
 mod stream;
 mod tar;
+mod time;
 mod unpack;
+mod zip;
 
 pub use error::{Error, Limit};
 pub use options::{Limits, Options};
-pub use report::{EntryName, RenameReason, Renamed, Report, SkipReason, Skipped};
-pub use unpack::{GzContent, GzInfo, inspect_gz, unpack_gz, unpack_tar, unpack_tar_gz};
+pub use report::{Converted, EntryName, RenameReason, Renamed, Report, SkipReason, Skipped};
+pub use unpack::{GzContent, GzInfo, inspect_gz, unpack_gz, unpack_tar, unpack_tar_gz, unpack_zip};

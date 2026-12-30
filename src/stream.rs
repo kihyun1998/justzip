@@ -1,4 +1,4 @@
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::ControlFlow;
 
 use crate::Error;
@@ -13,7 +13,7 @@ pub(crate) trait ByteStream {
 
     fn consume(&mut self, count: usize);
 
-    fn report(&mut self) -> Result<(), Error>;
+    fn show_progress(&mut self) -> Result<(), Error>;
 
     fn read_full(&mut self, buffer: &mut [u8]) -> Result<usize, Error> {
         let mut read = 0;
@@ -36,6 +36,8 @@ pub(crate) struct Source<'a, R> {
     buffer: Box<[u8]>,
     start: usize,
     end: usize,
+    position: u64,
+    length: u64,
     total: u64,
     progress: Option<Progress<'a>>,
 }
@@ -47,6 +49,8 @@ impl<'a, R: Read> Source<'a, R> {
             buffer: vec![0; KEPT + CHUNK].into_boxed_slice(),
             start: KEPT,
             end: KEPT,
+            position: 0,
+            length: u64::MAX,
             total: 0,
             progress,
         }
@@ -54,6 +58,38 @@ impl<'a, R: Read> Source<'a, R> {
 
     pub(crate) fn unread(&mut self, count: usize) {
         self.start -= count;
+    }
+
+    pub(crate) fn buffered(&self) -> &[u8] {
+        &self.buffer[self.start..self.end]
+    }
+}
+
+impl<'a, R: Read + Seek> Source<'a, R> {
+    pub(crate) fn seekable(mut reader: R, progress: Option<Progress<'a>>) -> Result<Self, Error> {
+        let length = reader.seek(SeekFrom::End(0))?;
+        let mut source = Self::new(reader, progress);
+        source.position = length;
+        source.length = length;
+        Ok(source)
+    }
+
+    pub(crate) fn length(&self) -> u64 {
+        self.length
+    }
+
+    pub(crate) fn seek_to(&mut self, offset: u64) -> Result<(), Error> {
+        let buffered = (self.end - KEPT) as u64;
+        match self.position.checked_sub(offset) {
+            Some(back) if back <= buffered => self.start = self.end - back as usize,
+            _ => {
+                self.reader.seek(SeekFrom::Start(offset))?;
+                self.start = KEPT;
+                self.end = KEPT;
+                self.position = offset;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -70,12 +106,13 @@ impl<R: Read> ByteStream for Source<'_, R> {
                 }
             };
             self.end += read;
+            self.position += read as u64;
             self.total += read as u64;
             if read > 0 {
-                self.report()?;
+                self.show_progress()?;
             }
         }
-        Ok(&self.buffer[self.start..self.end])
+        Ok(self.buffered())
     }
 
     fn consume(&mut self, count: usize) {
@@ -83,9 +120,9 @@ impl<R: Read> ByteStream for Source<'_, R> {
         debug_assert!(self.start <= self.end);
     }
 
-    fn report(&mut self) -> Result<(), Error> {
+    fn show_progress(&mut self) -> Result<(), Error> {
         match &mut self.progress {
-            Some(progress) => match progress(self.total) {
+            Some(progress) => match progress(self.total.min(self.length)) {
                 ControlFlow::Continue(()) => Ok(()),
                 ControlFlow::Break(()) => Err(Error::Stopped),
             },

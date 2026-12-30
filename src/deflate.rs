@@ -1,10 +1,9 @@
+use std::marker::PhantomData;
 use std::sync::OnceLock;
 
 use crate::Error;
+use crate::stream::ByteStream;
 
-const WINDOW: usize = 32 * 1024;
-const BUFFER: usize = 128 * 1024;
-const MAX_MATCH: usize = 258;
 const MAX_CODE_BITS: usize = 15;
 const END_OF_BLOCK: usize = 256;
 
@@ -48,7 +47,7 @@ const LENGTHS: [(u16, u8); 29] = [
     (258, 0),
 ];
 
-const DISTANCES: [(u16, u8); 30] = [
+const DISTANCES: [(u16, u8); 32] = [
     (1, 0),
     (2, 0),
     (3, 0),
@@ -79,7 +78,60 @@ const DISTANCES: [(u16, u8); 30] = [
     (12289, 12),
     (16385, 13),
     (24577, 13),
+    (32769, 14),
+    (49153, 14),
 ];
+
+const SURE_BITS: u32 = 56;
+
+pub(crate) trait Format {
+    const WINDOW: usize;
+    const BUFFER: usize;
+    const MAX_MATCH: usize;
+    const MATCH_BITS: u32;
+    const LENGTHS: [(u16, u8); 29];
+    const DISTANCES: &'static [(u16, u8)];
+
+    fn fixed_tables() -> &'static Tables;
+}
+
+/// RFC 1951.
+pub(crate) struct Deflate;
+
+impl Format for Deflate {
+    const WINDOW: usize = 32 * 1024;
+    const BUFFER: usize = 128 * 1024;
+    const MAX_MATCH: usize = 258;
+    const MATCH_BITS: u32 = 15 + 5 + 15 + 13;
+    const LENGTHS: [(u16, u8); 29] = LENGTHS;
+    const DISTANCES: &'static [(u16, u8)] = DISTANCES.split_at(30).0;
+
+    fn fixed_tables() -> &'static Tables {
+        static FIXED: OnceLock<Tables> = OnceLock::new();
+        FIXED.get_or_init(Tables::fixed::<Self>)
+    }
+}
+
+/// APPNOTE, section 4.4.5, method 9.
+pub(crate) struct Deflate64;
+
+impl Format for Deflate64 {
+    const WINDOW: usize = 64 * 1024;
+    const BUFFER: usize = 256 * 1024;
+    const MAX_MATCH: usize = 3 + 0xffff;
+    const MATCH_BITS: u32 = 15 + 16 + 15 + 14;
+    const LENGTHS: [(u16, u8); 29] = {
+        let mut lengths = LENGTHS;
+        lengths[28] = (3, 16);
+        lengths
+    };
+    const DISTANCES: &'static [(u16, u8)] = &DISTANCES;
+
+    fn fixed_tables() -> &'static Tables {
+        static FIXED: OnceLock<Tables> = OnceLock::new();
+        FIXED.get_or_init(Tables::fixed::<Self>)
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Entry(u32);
@@ -88,24 +140,24 @@ impl Entry {
     const LITERAL: u32 = 1 << 15;
     const END: u32 = 1 << 14;
     const SUBTABLE: u32 = 1 << 13;
-    const INVALID: u32 = 1 << 12;
+    const INVALID: u32 = 1 << 7;
 
     fn based((base, extra): (u16, u8)) -> Self {
         Self(u32::from(base) << 16 | u32::from(extra) << 8)
     }
 
-    fn litlen(symbol: usize) -> Self {
+    fn litlen<F: Format>(symbol: usize) -> Self {
         match symbol {
             0..END_OF_BLOCK => Self((symbol as u32) << 16 | Self::LITERAL),
             END_OF_BLOCK => Self(Self::END),
-            _ => LENGTHS
+            _ => F::LENGTHS
                 .get(symbol - 257)
                 .map_or(Self(Self::INVALID), |&row| Self::based(row)),
         }
     }
 
-    fn distance(symbol: usize) -> Self {
-        DISTANCES
+    fn distance<F: Format>(symbol: usize) -> Self {
+        F::DISTANCES
             .get(symbol)
             .map_or(Self(Self::INVALID), |&row| Self::based(row))
     }
@@ -119,11 +171,11 @@ impl Entry {
     }
 
     fn code_bits(self) -> u32 {
-        self.0 & 0xff
+        self.0 & 0x7f
     }
 
     fn extra_bits(self) -> u32 {
-        (self.0 >> 8) & 0xf
+        (self.0 >> 8) & 0x1f
     }
 
     fn value(self) -> usize {
@@ -239,31 +291,28 @@ impl Table {
 }
 
 #[derive(Default)]
-struct Tables {
+pub(crate) struct Tables {
     litlen: Table,
     distance: Table,
 }
 
 impl Tables {
-    fn build(&mut self, litlen: &[u8], distance: &[u8]) -> Result<(), Error> {
+    fn build<F: Format>(&mut self, litlen: &[u8], distance: &[u8]) -> Result<(), Error> {
         self.litlen
-            .build(litlen, LITLEN_ROOT_BITS, true, Entry::litlen)?;
+            .build(litlen, LITLEN_ROOT_BITS, true, Entry::litlen::<F>)?;
         self.distance
-            .build(distance, DISTANCE_ROOT_BITS, true, Entry::distance)
+            .build(distance, DISTANCE_ROOT_BITS, true, Entry::distance::<F>)
     }
 
-    fn fixed() -> &'static Self {
-        static FIXED: OnceLock<Tables> = OnceLock::new();
-        FIXED.get_or_init(|| {
-            let mut litlen = [8; 288];
-            litlen[144..256].fill(9);
-            litlen[256..280].fill(7);
-            let mut tables = Self::default();
-            tables
-                .build(&litlen, &[5; 32])
-                .expect("the fixed codes are complete");
-            tables
-        })
+    fn fixed<F: Format>() -> Self {
+        let mut litlen = [8; 288];
+        litlen[144..256].fill(9);
+        litlen[256..280].fill(7);
+        let mut tables = Self::default();
+        tables
+            .build::<F>(&litlen, &[5; 32])
+            .expect("the fixed codes are complete");
+        tables
     }
 }
 
@@ -294,8 +343,7 @@ struct CodeCounts {
     code_length: usize,
 }
 
-/// A DEFLATE decoder (RFC 1951) that takes its input in pieces of any size.
-pub(crate) struct Inflate {
+pub(crate) struct Inflate<F = Deflate> {
     bits: u64,
     bit_count: u32,
     state: State,
@@ -303,12 +351,14 @@ pub(crate) struct Inflate {
     lengths: [u8; 320],
     code_lengths: Table,
     tables: Tables,
+    pending_length: usize,
     buffer: Box<[u8]>,
     filled: usize,
     consumed: usize,
+    format: PhantomData<F>,
 }
 
-impl Inflate {
+impl<F: Format> Inflate<F> {
     pub(crate) fn new() -> Self {
         Self {
             bits: 0,
@@ -318,9 +368,11 @@ impl Inflate {
             lengths: [0; 320],
             code_lengths: Table::default(),
             tables: Tables::default(),
-            buffer: vec![0; BUFFER].into_boxed_slice(),
+            pending_length: 0,
+            buffer: vec![0; F::BUFFER].into_boxed_slice(),
             filled: 0,
             consumed: 0,
+            format: PhantomData,
         }
     }
 
@@ -329,6 +381,7 @@ impl Inflate {
         self.bit_count = 0;
         self.state = State::BlockHeader;
         self.last_block = false;
+        self.pending_length = 0;
         self.filled = 0;
         self.consumed = 0;
     }
@@ -350,6 +403,23 @@ impl Inflate {
         let mut rest = input;
         let status = self.run(&mut rest)?;
         Ok((input.len() - rest.len(), status))
+    }
+
+    pub(crate) fn read_from(&mut self, source: &mut impl ByteStream) -> Result<bool, Error> {
+        loop {
+            let input = source.fill()?;
+            let at_end = input.is_empty();
+            let (used, status) = self.step(input)?;
+            source.consume(used);
+            match status {
+                Status::Done => return Ok(true),
+                Status::NeedInput if at_end => {
+                    return Err(Error::damaged("the compressed data is cut short"));
+                }
+                _ if !self.output().is_empty() => return Ok(false),
+                Status::NeedInput | Status::OutputFull => {}
+            }
+        }
     }
 
     fn run(&mut self, input: &mut &[u8]) -> Result<Status, Error> {
@@ -447,7 +517,7 @@ impl Inflate {
                             return Err(Error::damaged("a DEFLATE block has no end code"));
                         }
                         let (litlen, distance) = self.lengths[..total].split_at(counts.litlen);
-                        self.tables.build(litlen, distance)?;
+                        self.tables.build::<F>(litlen, distance)?;
                         self.state = State::DynamicBlock;
                         continue;
                     }
@@ -483,16 +553,16 @@ impl Inflate {
     }
 
     fn make_room(&mut self) -> bool {
-        if self.buffer.len() - self.filled >= MAX_MATCH {
+        if self.buffer.len() - self.filled >= F::MAX_MATCH {
             return true;
         }
         if self.consumed < self.filled {
             return false;
         }
         self.buffer
-            .copy_within(self.filled - WINDOW..self.filled, 0);
-        self.filled = WINDOW;
-        self.consumed = WINDOW;
+            .copy_within(self.filled - F::WINDOW..self.filled, 0);
+        self.filled = F::WINDOW;
+        self.consumed = F::WINDOW;
         true
     }
 
@@ -559,26 +629,27 @@ impl Inflate {
 
     fn decode_symbols(&mut self, input: &mut &[u8]) -> Result<Symbols, Error> {
         let tables = match self.state {
-            State::FixedBlock => Tables::fixed(),
+            State::FixedBlock => F::fixed_tables(),
             _ => &self.tables,
         };
         let buffer = &mut *self.buffer;
         let mut bits = self.bits;
         let mut bit_count = self.bit_count;
         let mut filled = self.filled;
+        let mut pending_length = self.pending_length;
         let mut rest = *input;
 
         let outcome = loop {
-            if filled > BUFFER - MAX_MATCH {
+            if filled > F::BUFFER - F::MAX_MATCH {
                 break Ok(Symbols::NeedRoom);
             }
             if let Some(word) = rest.first_chunk::<8>() {
                 bits |= u64::from_le_bytes(*word) << bit_count;
                 rest = &rest[(63 - bit_count as usize) / 8..];
-                bit_count |= 56;
+                bit_count |= SURE_BITS;
             } else {
                 bits &= (1 << bit_count) - 1;
-                while bit_count < 56 {
+                while bit_count < SURE_BITS {
                     let Some((&byte, after)) = rest.split_first() else {
                         break;
                     };
@@ -588,29 +659,42 @@ impl Inflate {
                 }
             }
 
-            let entry = tables.litlen.lookup(bits);
-            if entry.code_bits() > bit_count {
-                break Ok(Symbols::NeedInput);
-            }
-            if entry.is(Entry::LITERAL) {
-                buffer[filled] = entry.value() as u8;
-                filled += 1;
-                bits >>= entry.code_bits();
-                bit_count -= entry.code_bits();
-                continue;
-            }
-            if entry.is(Entry::END) {
-                bits >>= entry.code_bits();
-                bit_count -= entry.code_bits();
-                break Ok(Symbols::End);
-            }
-            if entry.is(Entry::INVALID) {
-                break Err(Error::damaged("a DEFLATE block has an unknown length code"));
-            }
+            let mut length = pending_length;
+            let mut used = 0;
+            if F::MATCH_BITS <= SURE_BITS || length == 0 {
+                let entry = tables.litlen.lookup(bits);
+                if entry.code_bits() > bit_count {
+                    break Ok(Symbols::NeedInput);
+                }
+                if entry.is(Entry::LITERAL) {
+                    buffer[filled] = entry.value() as u8;
+                    filled += 1;
+                    bits >>= entry.code_bits();
+                    bit_count -= entry.code_bits();
+                    continue;
+                }
+                if entry.is(Entry::END) {
+                    bits >>= entry.code_bits();
+                    bit_count -= entry.code_bits();
+                    break Ok(Symbols::End);
+                }
+                if entry.is(Entry::INVALID) {
+                    break Err(Error::damaged("a DEFLATE block has an unknown length code"));
+                }
 
-            let mut used = entry.code_bits();
-            let length = entry.value() + extra(bits >> used, entry.extra_bits());
-            used += entry.extra_bits();
+                used = entry.code_bits();
+                length = entry.value() + extra(bits >> used, entry.extra_bits());
+                used += entry.extra_bits();
+                if F::MATCH_BITS > SURE_BITS {
+                    if used > bit_count {
+                        break Ok(Symbols::NeedInput);
+                    }
+                    bits >>= used;
+                    bit_count -= used;
+                    pending_length = length;
+                    continue;
+                }
+            }
             let entry = tables.distance.lookup(bits >> used);
             used += entry.code_bits();
             if used > bit_count {
@@ -635,11 +719,13 @@ impl Inflate {
             bit_count -= used;
             copy_match(buffer, filled, distance, length);
             filled += length;
+            pending_length = 0;
         };
 
         self.bits = bits & ((1 << bit_count) - 1);
         self.bit_count = bit_count;
         self.filled = filled;
+        self.pending_length = pending_length;
         *input = rest;
         outcome
     }
@@ -683,8 +769,10 @@ mod tests {
             .collect()
     }
 
-    fn inflate_in_pieces(stream: &[u8], piece: usize) -> Result<Option<(Vec<u8>, usize)>, Error> {
-        let mut inflate = Inflate::new();
+    type Outcome = Result<Option<(Vec<u8>, usize)>, Error>;
+
+    fn inflate_in_pieces<F: Format>(stream: &[u8], piece: usize) -> Outcome {
+        let mut inflate = Inflate::<F>::new();
         let mut out = Vec::new();
         let mut at = 0usize;
         loop {
@@ -702,9 +790,13 @@ mod tests {
     }
 
     fn inflate(stream: &[u8]) -> Option<Vec<u8>> {
-        let whole = inflate_in_pieces(stream, usize::MAX);
+        inflate_as::<Deflate>(stream)
+    }
+
+    fn inflate_as<F: Format>(stream: &[u8]) -> Option<Vec<u8>> {
+        let whole = inflate_in_pieces::<F>(stream, usize::MAX);
         for piece in [1, 2, 3, 7, 9] {
-            let split = inflate_in_pieces(stream, piece);
+            let split = inflate_in_pieces::<F>(stream, piece);
             assert_eq!(
                 split.ok(),
                 whole.as_ref().ok().cloned(),
@@ -716,9 +808,6 @@ mod tests {
 
     #[test]
     fn reads_each_block_type_as_zlib_writes_it() {
-        let text: String = (0..60)
-            .map(|i| format!("line {} of the text\n", i * i))
-            .collect();
         assert_eq!(
             inflate(&hex("010c00f3ff73746f726564206279746573")).unwrap(),
             b"stored bytes"
@@ -734,7 +823,7 @@ mod tests {
                 "5ba861925e476fae94c3f796e8c29cf2f5f8dbc507"
             )))
             .unwrap(),
-            text.as_bytes()
+            text()
         );
     }
 
@@ -743,7 +832,9 @@ mod tests {
         let mut stream = hex("cb48cdc9c90700");
         stream.extend_from_slice(b"what follows the stream");
         for piece in [1, 5, 8, 100] {
-            let (out, used) = inflate_in_pieces(&stream, piece).unwrap().unwrap();
+            let (out, used) = inflate_in_pieces::<Deflate>(&stream, piece)
+                .unwrap()
+                .unwrap();
             assert_eq!((out.as_slice(), used), (&b"hello"[..], 7));
         }
     }
@@ -790,7 +881,7 @@ mod tests {
         assert_eq!(inflate(&stream).unwrap(), b"abcabc");
         for cut in 0..stream.len() {
             assert!(
-                matches!(inflate_in_pieces(&stream[..cut], 64), Ok(None)),
+                matches!(inflate_in_pieces::<Deflate>(&stream[..cut], 64), Ok(None)),
                 "cut at {cut}"
             );
         }
@@ -822,11 +913,11 @@ mod tests {
             "0cc081000000000090ff6b0400",
         ] {
             assert!(
-                inflate_in_pieces(&hex(stream), usize::MAX).is_err(),
+                inflate_in_pieces::<Deflate>(&hex(stream), usize::MAX).is_err(),
                 "{stream}"
             );
             assert!(
-                inflate_in_pieces(&hex(stream), 1).is_err(),
+                inflate_in_pieces::<Deflate>(&hex(stream), 1).is_err(),
                 "{stream} in pieces"
             );
         }
@@ -910,6 +1001,92 @@ mod tests {
             ),
         ] {
             assert_eq!(inflate(&hex(stream)), want.map(hex), "{stream}");
+        }
+    }
+
+    /// Raw data of a zip 7-Zip wrote with `-mm=Deflate64 -mx=9`.
+    const DEFLATE64_TEXT: &str = concat!(
+        "6d92310e02310c047b5e912738f6c6891f74082404cd153c1f89f232ed68b3f6",
+        "c6fb7abe8f66ed736fe7e368e7f13d6f7fd477a41d153ccc9df9d859804ee097",
+        "307675986b94c24929014cca5214c6072524e502cf70014cfa6f4a24917281e7",
+        "f0023861cfa44449cae90590a62fdab32851255ed3457415d03e12a8fb205aa4",
+        "0dbcbeb028033b956644b1a933c977091b18542cc30ef68e75b5021a26a0b20e",
+        "7450364fd44ef45db843d1be81d9a207695d0534524075b9c50f"
+    );
+
+    fn text() -> Vec<u8> {
+        let lines = (0..60).map(|i| format!("line {} of the text\n", i * i));
+        lines.collect::<String>().into_bytes()
+    }
+
+    #[test]
+    fn reads_deflate64_as_7_zip_writes_it() {
+        let stream = hex(DEFLATE64_TEXT);
+        assert_eq!(inflate_as::<Deflate64>(&stream).unwrap(), text());
+        for cut in 0..stream.len() {
+            let cut_short = inflate_in_pieces::<Deflate64>(&stream[..cut], 64);
+            assert!(matches!(cut_short, Ok(None)), "cut at {cut}");
+        }
+    }
+
+    /// Two stored blocks and a dynamic one, where the codes 285, 30 and 31 are
+    /// fifteen bits long. The longest match starts at each bit of a byte. 7-Zip
+    /// 26.03 unpacks it to the same bytes.
+    #[test]
+    fn reads_the_longest_and_furthest_matches_of_deflate64() {
+        let last = hex(concat!(
+            "edffdb922449922ccb22b1a87964f5ac0d000000000000000000000000000000",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "0000000000000000007000000000000000000000000000000e00000000000000",
+            "00128b9a4756cfdae7fcfffffffffffffffeffffffffffff7fffffffffffffff",
+            "bfffffffffffffffdfffffffffffffffeffffffffffffffff7ffffffffffffff",
+            "fbfffffffffffffffdff6924fe7faaeaff1f00e0ff0f00fcff00"
+        ));
+        let mut expected: Vec<u8> = (0..65_535u32).map(|i| (i % 251) as u8).collect();
+        let mut stream = b"\0\xff\xff\0\0".to_vec();
+        stream.extend_from_slice(&expected);
+        stream.extend_from_slice(b"\0\x01\0\xfe\xff\x07");
+        stream.extend_from_slice(&last);
+
+        expected.push(7);
+        let longest = [(3 + 0xffff, 65_536, Some(2)); 8];
+        let others = [(3 + 0x1234, 32_769 + 0x2aaa, None), (3, 49_153, None)];
+        for (length, distance, literal) in longest.into_iter().chain(others) {
+            for _ in 0..length {
+                expected.push(expected[expected.len() - distance]);
+            }
+            expected.extend(literal);
+        }
+        assert!(inflate_as::<Deflate64>(&stream).unwrap() == expected);
+        assert!(inflate(&stream).is_none());
+    }
+
+    #[test]
+    fn starts_anew_after_a_reset_anywhere() {
+        let stream = hex(DEFLATE64_TEXT);
+        let mut inflate = Inflate::<Deflate64>::new();
+        for cut in 0..stream.len() {
+            inflate.step(&stream[..cut]).unwrap();
+            inflate.reset();
+            let (_, status) = inflate.step(&stream).unwrap();
+            assert_eq!(status, Status::Done);
+            assert!(inflate.output() == text(), "after {cut}");
+            inflate.reset();
+        }
+    }
+
+    #[test]
+    fn rejects_what_no_deflate64_stream_holds() {
+        for (case, stream) in [
+            ("a match from before the start", "030200"),
+            ("length code 286", "1b0300"),
+            ("287 length codes", "f500000000000000000000"),
+            ("block type 3", "07"),
+        ] {
+            let result = inflate_in_pieces::<Deflate64>(&hex(stream), usize::MAX);
+            assert!(result.is_err(), "{case}");
         }
     }
 }

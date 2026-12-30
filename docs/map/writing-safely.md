@@ -1,6 +1,6 @@
 # Writing safely
 
-`src/destination.rs` writes entries below a new folder, and `src/name.rs` turns their names into names the system can store. The archive is not trusted. Other programs that change the destination during a run are out of scope.
+`src/destination.rs` writes entries below a new folder. `src/destination/file.rs` holds the file being written, `src/destination/system.rs` the calls to the operating system, and `src/name.rs` turns their names into names the system can store. The archive is not trusted. Other programs that change the destination during a run are out of scope.
 
 ## Paths
 
@@ -27,6 +27,7 @@
 ## Names
 
 - Windows: characters it forbids become `_`, a final dot or space becomes `_`, and a device name gets `_` in front. The rules are those of Microsoft's "Naming Files, Paths, and Namespaces", plus `CONIN$` and `CONOUT$`, which Go also reserves. Link targets are changed in the same way.
+- A zero byte becomes `_` on every system. A zip and a pax header can hold one.
 - macOS: APFS stores only valid UTF-8, so invalid bytes become `_`, as on Windows.
 - A name the file system refuses for another reason, such as its length, fails the run with `Error::Io`.
 
@@ -40,11 +41,11 @@
 ## Limits
 
 - Bytes are counted as they are written, not as the archive declares them. Holes in sparse files count.
-- `max_files` counts every entry, skipped ones too, and every folder made because an entry needed it. The entry for the top folder does not count.
+- `max_files` counts every entry, skipped ones too, and every folder made because an entry needed it. The entry for the top folder does not count, except when a zip repeats it (`reading-zip.md`).
 
 ## Progress
 
-- The app's callback runs each time input is read, after each piece of content, and after each entry. Empty files compress to almost nothing: without the last, 5,000 of them came out of one read, with one call.
+- The app's callback runs each time input is read, after each entry of a zip's directory, after each piece of content, and after each entry. Empty files compress to almost nothing: without the last, 5,000 of them came out of one read, with one call.
 
 ## Cleaning up
 

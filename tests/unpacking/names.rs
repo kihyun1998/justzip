@@ -1,11 +1,12 @@
 use std::fs;
 use std::path::Path;
 
-use justzip::{RenameReason, SkipReason, unpack_tar_gz};
+use justzip::{Error, Options, RenameReason, SkipReason, unpack_tar, unpack_tar_gz};
 
 use crate::common::{Entry, Tar, TempDir, at, fixture, list, modified, options, skipped, unpack};
+use crate::formats::check_tree;
 
-fn renamed(report: &justzip::Report) -> Vec<(String, String, RenameReason)> {
+pub fn renamed(report: &justzip::Report) -> Vec<(String, String, RenameReason)> {
     let renamed = report.renamed().iter();
     renamed
         .map(|entry| {
@@ -125,6 +126,81 @@ fn a_name_that_is_not_utf_8_is_kept_where_the_system_can_store_it() {
     }
 }
 
+pub const KOREAN: &[u8] = b"\xc7\xd1\xb1\xdb";
+
+pub fn cp949(name: &[u8]) -> Option<String> {
+    let at = name.windows(4).position(|bytes| bytes == KOREAN)?;
+    let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).unwrap();
+    Some(text(&name[..at]) + "한글" + &text(&name[at + 4..]))
+}
+
+#[test]
+fn the_apps_decoder_reads_tar_names_that_are_not_utf_8() {
+    let temp = TempDir::new();
+    let dest = temp.join("out");
+    let mut seen = Vec::new();
+    let options = options().decode_names(|name| {
+        seen.push(name.to_vec());
+        cp949(name)
+    });
+    let report = unpack_tar_gz(fixture("bsdtar-ustar.tar.gz"), &dest, options).unwrap();
+    assert!(report.renamed().is_empty(), "{report:?}");
+    check_tree(&dest, "한글.txt");
+    assert_eq!(seen, [[b"tree/", KOREAN, b".txt"].concat()]);
+}
+
+#[test]
+fn links_in_a_tar_follow_the_names_the_app_decoded() {
+    let temp = TempDir::new();
+    let dest = temp.join("out");
+    let entry = |kind, path, target| Entry {
+        kind,
+        path,
+        target,
+        ..Entry::default()
+    };
+    let tar = Tar::new()
+        .entry(Entry {
+            content: b"x",
+            ..entry(b'0', KOREAN, b"")
+        })
+        .entry(entry(b'1', b"hard", KOREAN))
+        .entry(entry(b'2', b"soft", KOREAN))
+        .finish();
+    let report = unpack_tar(&tar[..], &dest, options().decode_names(cp949)).unwrap();
+    assert!(report.skipped().is_empty(), "{report:?}");
+    assert_eq!(list(&dest), ["hard", "soft", "한글"]);
+    assert_eq!(fs::read(dest.join("soft")).unwrap(), b"x");
+}
+
+#[test]
+fn a_tar_name_the_app_cannot_decode_is_handled_as_without_a_decoder() {
+    let unpacked = |options: Options<'_>| {
+        let temp = TempDir::new();
+        let dest = temp.join("out");
+        unpack_tar_gz(fixture("bsdtar-ustar.tar.gz"), &dest, options).unwrap();
+        list(&dest)
+    };
+    let without = unpacked(options());
+    assert_eq!(unpacked(options().decode_names(|_| None)), without);
+}
+
+#[test]
+fn a_decoded_name_that_leaves_the_destination_fails_the_run() {
+    let temp = TempDir::new();
+    let tar = Tar::new().entry(Entry {
+        path: b"\xff",
+        ..Entry::default()
+    });
+    let options = options().decode_names(|_| Some("../evil".into()));
+    let result = unpack_tar(&tar.finish()[..], temp.join("out"), options);
+    assert!(
+        matches!(result, Err(Error::UnsafePath { .. })),
+        "{result:?}"
+    );
+    assert!(temp.list().is_empty());
+}
+
 #[test]
 fn of_two_entries_with_one_name_the_later_remains() {
     let temp = TempDir::new();
@@ -218,7 +294,7 @@ fn an_entry_that_replaces_a_folder_keeps_its_own_time() {
     assert_eq!(modified(&dest.join("entry")), at(1_200_000_000));
 }
 
-fn ignores_case(temp: &TempDir) -> bool {
+pub fn ignores_case(temp: &TempDir) -> bool {
     fs::write(temp.join("probe"), "").unwrap();
     let ignores = temp.join("PROBE").exists();
     fs::remove_file(temp.join("probe")).unwrap();
@@ -296,8 +372,5 @@ fn an_entry_for_the_top_folder_is_not_a_file() {
         ..Entry::default()
     };
     let result = crate::common::try_unpack(Tar::new().entry(entry), &temp.join("other"));
-    assert!(
-        matches!(result, Err(justzip::Error::Damaged { .. })),
-        "{result:?}"
-    );
+    assert!(matches!(result, Err(Error::Damaged { .. })), "{result:?}");
 }

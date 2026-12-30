@@ -14,13 +14,17 @@ pub struct Limits {
     pub max_files: u64,
 }
 
+pub(crate) type DecodeName<'a> = Box<dyn FnMut(&[u8]) -> Option<String> + 'a>;
+
 pub(crate) type Progress<'a> = Box<dyn FnMut(u64) -> ControlFlow<()> + 'a>;
 
 /// How to unpack.
 pub struct Options<'a> {
     pub(crate) limits: Limits,
     pub(crate) keep_completed_files: bool,
+    pub(crate) skip_unreadable_entries: bool,
     pub(crate) progress: Option<Progress<'a>>,
+    pub(crate) decode_name: Option<DecodeName<'a>>,
 }
 
 impl<'a> Options<'a> {
@@ -30,7 +34,9 @@ impl<'a> Options<'a> {
         Self {
             limits,
             keep_completed_files: false,
+            skip_unreadable_entries: false,
             progress: None,
+            decode_name: None,
         }
     }
 
@@ -42,13 +48,43 @@ impl<'a> Options<'a> {
         self
     }
 
-    /// Calls `report` again and again while unpacking, with the number of
-    /// bytes of the archive read so far. Unpacking ends with
+    /// Whether to go on without the entries of a zip that are known beforehand
+    /// to be impossible to unpack: those in need of a password, or of a
+    /// compression or encryption method this library does not have. They are
+    /// then among [`Report::skipped`](crate::Report::skipped). Otherwise the
+    /// run fails with a list of them before it writes anything.
+    ///
+    /// A tar has no list of its entries, so this changes nothing for one.
+    #[must_use]
+    pub fn skip_unreadable_entries(mut self, skip: bool) -> Self {
+        self.skip_unreadable_entries = skip;
+        self
+    }
+
+    /// Reads names that are not UTF-8 with `decode`, in a zip and in a tar.
+    ///
+    /// Older programs write names in the code page of the system they run on
+    /// and do not say which. `decode` gets a whole path as the archive stores
+    /// it, or the target of a link, and returns it as text, or `None` where it
+    /// cannot read it. Without a decoder, and after `None`, a zip's name is
+    /// read as code page 437 and a tar's is kept as bytes.
+    ///
+    /// A short name in another encoding can be valid UTF-8 by chance. It is
+    /// then read as UTF-8.
+    #[must_use]
+    pub fn decode_names(mut self, decode: impl FnMut(&[u8]) -> Option<String> + 'a) -> Self {
+        self.decode_name = Some(Box::new(decode));
+        self
+    }
+
+    /// Calls `progress` again and again while unpacking, with the number of
+    /// bytes of the archive read so far. Parts of a zip are read twice, so there
+    /// the number can reach the length of the archive early. Unpacking ends with
     /// [`Error::Stopped`](crate::Error::Stopped) once it returns
     /// [`ControlFlow::Break`].
     #[must_use]
-    pub fn on_progress(mut self, report: impl FnMut(u64) -> ControlFlow<()> + 'a) -> Self {
-        self.progress = Some(Box::new(report));
+    pub fn on_progress(mut self, progress: impl FnMut(u64) -> ControlFlow<()> + 'a) -> Self {
+        self.progress = Some(Box::new(progress));
         self
     }
 }
@@ -58,6 +94,7 @@ impl std::fmt::Debug for Options<'_> {
         f.debug_struct("Options")
             .field("limits", &self.limits)
             .field("keep_completed_files", &self.keep_completed_files)
+            .field("skip_unreadable_entries", &self.skip_unreadable_entries)
             .finish_non_exhaustive()
     }
 }

@@ -20,7 +20,7 @@ pub(crate) struct Entry {
 }
 
 pub(crate) enum Kind {
-    File,
+    File { unknown_type: Option<u8> },
     Folder,
     SymbolicLink { target: Vec<u8> },
     HardLink { target: Vec<u8> },
@@ -65,8 +65,8 @@ impl<S: ByteStream> Tar<S> {
         }
     }
 
-    pub(crate) fn report(&mut self) -> Result<(), Error> {
-        self.stream.report()
+    pub(crate) fn show_progress(&mut self) -> Result<(), Error> {
+        self.stream.show_progress()
     }
 
     pub(crate) fn drain(mut self) -> Result<(), Error> {
@@ -76,7 +76,7 @@ impl<S: ByteStream> Tar<S> {
                 return Ok(());
             }
             self.stream.consume(count);
-            self.stream.report()?;
+            self.stream.show_progress()?;
         }
     }
 
@@ -152,19 +152,20 @@ impl<S: ByteStream> Tar<S> {
             b'S' => {
                 self.expect_data(size()?);
                 self.read_old_sparse_map(header)?;
-                Kind::File
+                Kind::File { unknown_type: None }
             }
-            _ => {
+            kind => {
                 self.expect_data(size()?);
+                let unknown_type = Some(kind).filter(|kind| !matches!(kind, 0 | b'0' | b'7'));
                 if let Some(sparse) = attributes.sparse {
                     if let Some(name) = self.read_pax_sparse_map(sparse)? {
                         path = name;
                     }
-                    Kind::File
+                    Kind::File { unknown_type }
                 } else if path.ends_with(b"/") && self.stored == 0 {
                     Kind::Folder
                 } else {
-                    Kind::File
+                    Kind::File { unknown_type }
                 }
             }
         };
@@ -224,7 +225,7 @@ impl<S: ByteStream> Tar<S> {
             }
             let count = usize::try_from(left).map_or(bytes.len(), |left| left.min(bytes.len()));
             self.stream.consume(count);
-            self.stream.report()?;
+            self.stream.show_progress()?;
             left -= count as u128;
         }
         Ok(())

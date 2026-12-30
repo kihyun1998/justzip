@@ -1,7 +1,7 @@
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
-use crate::RenameReason;
+use crate::{EntryName, Error, RenameReason};
 
 /// The longest path Linux takes (`PATH_MAX` in `linux/limits.h`).
 pub(crate) const MAX_PATH: usize = 4096;
@@ -19,7 +19,30 @@ pub(crate) enum Step {
     Into(OsString),
 }
 
-pub(crate) fn local_path(path: &[u8]) -> Option<LocalPath> {
+impl LocalPath {
+    pub(crate) fn of_a_file(self) -> Result<Self, Error> {
+        if self.names.is_empty() {
+            return Err(Error::damaged("a file has no name"));
+        }
+        Ok(self)
+    }
+}
+
+pub(crate) fn check_length(path: &[u8]) -> Result<(), Error> {
+    if path.len() > MAX_PATH {
+        return Err(Error::unsupported("a path over 4096 bytes"));
+    }
+    Ok(())
+}
+
+pub(crate) fn local_path(path: &[u8]) -> Result<LocalPath, Error> {
+    check_length(path)?;
+    path_inside(path).ok_or_else(|| Error::UnsafePath {
+        name: EntryName::new(path),
+    })
+}
+
+fn path_inside(path: &[u8]) -> Option<LocalPath> {
     if is_absolute(path) {
         return None;
     }
@@ -81,7 +104,9 @@ pub(crate) fn steps_of(link: &Path) -> Option<Vec<Step>> {
 
 pub(crate) fn link_text(target: &[u8], steps: &[Step]) -> PathBuf {
     #[cfg(unix)]
-    if !cfg!(target_vendor = "apple") || std::str::from_utf8(target).is_ok() {
+    if !target.contains(&0)
+        && (!cfg!(target_vendor = "apple") || std::str::from_utf8(target).is_ok())
+    {
         use std::os::unix::ffi::OsStrExt;
         return PathBuf::from(std::ffi::OsStr::from_bytes(target));
     }
@@ -125,7 +150,13 @@ pub(crate) fn rises_above(mut depth: usize, mut ups: impl Iterator<Item = bool>)
 #[cfg(all(unix, not(target_vendor = "apple")))]
 fn local_name(name: &[u8]) -> (OsString, Option<RenameReason>) {
     use std::os::unix::ffi::OsStringExt;
-    (OsString::from_vec(name.to_vec()), None)
+    let mut name = name.to_vec();
+    let mut reason = None;
+    for byte in name.iter_mut().filter(|byte| **byte == 0) {
+        *byte = b'_';
+        reason = Some(RenameReason::Character);
+    }
+    (OsString::from_vec(name), reason)
 }
 
 #[cfg(not(all(unix, not(target_vendor = "apple"))))]
@@ -143,6 +174,9 @@ fn local_name(name: &[u8]) -> (OsString, Option<RenameReason>) {
         let (changed, windows_reason) = windows_name(&text);
         text = changed;
         reason = reason.or(windows_reason);
+    } else if text.contains('\0') {
+        text = text.replace('\0', "_");
+        reason = reason.or(Some(RenameReason::Character));
     }
     (text.into(), reason)
 }

@@ -2,4 +2,5 @@
 * text=auto
 tests/fixtures/*.gz binary
 tests/fixtures/*.tar binary
+tests/fixtures/*.zip binary
 *.sh text eol=lf

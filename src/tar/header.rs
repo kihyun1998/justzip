@@ -1,6 +1,7 @@
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use crate::Error;
+use crate::time::since_1970;
 
 pub(crate) const BLOCK: usize = 512;
 
@@ -78,7 +79,7 @@ impl<'b> Header<'b> {
     }
 
     pub(crate) fn modified(&self) -> Option<SystemTime> {
-        time(number(&self.0[136..148])?, 0)
+        since_1970(number(&self.0[136..148])?, 0)
     }
 
     pub(crate) fn sparse(&self) -> Result<SparseFields<'b>, Error> {
@@ -137,14 +138,4 @@ fn number(field: &[u8]) -> Option<i64> {
             b'0'..=b'7' => value.checked_mul(8)?.checked_add(i64::from(digit - b'0')),
             _ => None,
         })
-}
-
-pub(crate) fn time(seconds: i64, nanoseconds: u32) -> Option<SystemTime> {
-    let distance = Duration::from_secs(seconds.unsigned_abs());
-    let whole = if seconds < 0 {
-        SystemTime::UNIX_EPOCH.checked_sub(distance)
-    } else {
-        SystemTime::UNIX_EPOCH.checked_add(distance)
-    };
-    whole?.checked_add(Duration::from_nanos(nanoseconds.into()))
 }
