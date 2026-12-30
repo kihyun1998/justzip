@@ -27,7 +27,7 @@ const PATHS_THAT_LEAVE: &[&str] = &[
 #[test]
 fn a_path_that_leaves_the_destination_fails_the_run() {
     for path in PATHS_THAT_LEAVE {
-        for kind in [b'0', b'1', b'2', b'3', b'5'] {
+        for kind in *b"01235" {
             let temp = TempDir::new();
             fs::create_dir(temp.join("around")).unwrap();
             let entry = Entry {
@@ -70,7 +70,7 @@ fn a_link_that_points_outside_is_skipped_and_the_rest_unpacks() {
         #[cfg(windows)]
         "\\Windows",
     ] {
-        for kind in [b'1', b'2'] {
+        for kind in *b"12" {
             let temp = TempDir::new();
             fs::write(temp.join("secret"), "secret").unwrap();
             let dest = temp.join("out");

@@ -642,7 +642,7 @@ fn what_is_not_supported_is_told_apart_from_damage() {
     assert!(!is_damaged_tar(
         &Tar::new().pax(b'x', &records).file("sparse", "").finish()
     ));
-    for kind in [b'x', b'g', b'L', b'K'] {
+    for kind in *b"xgLK" {
         let entry = Entry {
             kind,
             path: b"large",
