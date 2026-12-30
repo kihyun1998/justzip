@@ -25,7 +25,13 @@
 
 Long names, extended headers and sparse maps are held in memory. All that belongs to one entry is limited to 8 MiB together, so that headers in a row do not add up. A sparse map in a global header is dropped, since it could fit one file only.
 
-An entry of a type we do not know is skipped and reported. POSIX pax says to extract it as a regular file if the type has data. We do not, because the types in use that we skip are not files of their own: `M` is a part of a file split over volumes, and `A` is a Solaris access list.
+An entry of a type we do not know is unpacked as a regular file, as POSIX pax says, and by the same rules as one:
+
+- Its size field gives the length of its data. POSIX says so for every type but 1 to 6, and asks every extension to give the field a meaning. An unknown entry of size 0 is therefore an empty file.
+- If it is empty and its name ends in a slash, it is a folder. POSIX describes the slash as a convention from before tar had a type for folders. libarchive applies it to unknown types too; GNU tar makes a file.
+- POSIX also asks for a message that the entry was converted. We give none: the report lists skipped and renamed entries only.
+
+Two types we know are skipped and reported, because they are not files of their own: `M` is a part of a file split over volumes, and `A` is a Solaris access list.
 
 ## Sample archives
 

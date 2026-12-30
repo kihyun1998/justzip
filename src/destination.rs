@@ -80,9 +80,8 @@ impl PartialFile {
     }
 
     fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.file
-            .as_mut()
-            .map_or(Ok(()), |file| file.write_all(bytes))
+        let file = self.file.as_mut().expect("the file is open");
+        file.write_all(bytes)
     }
 
     fn write_zeros(&mut self, mut count: u64) -> io::Result<()> {

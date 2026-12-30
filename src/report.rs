@@ -85,8 +85,7 @@ pub enum SkipReason {
     /// A link the system refused to create, or whose target is empty or over
     /// 4096 bytes long.
     LinkRefused,
-    /// A device, a pipe or another entry that is not a file, a folder or a
-    /// link.
+    /// A device, a pipe, a part of a file split over volumes or an access list.
     Special,
     /// Something else that was unpacked is in its place: an entry with another
     /// name that the file system takes for the same, a folder that is not

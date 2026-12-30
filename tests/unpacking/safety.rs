@@ -315,8 +315,13 @@ fn devices_and_other_special_entries_are_skipped() {
     let temp = TempDir::new();
     let dest = temp.join("out");
     let mut tar = Tar::new();
-    for kind in [b'3', b'4', b'6', b'M', b'~'] {
-        let content: &[u8] = if kind == b'~' { &[1; 700] } else { b"" };
+    for (kind, content) in [
+        (b'3', &b""[..]),
+        (b'4', b""),
+        (b'6', b""),
+        (b'M', &[1; 700]),
+        (b'A', &[1; 700]),
+    ] {
         tar = tar.entry(Entry {
             kind,
             path: &[kind],
@@ -326,7 +331,7 @@ fn devices_and_other_special_entries_are_skipped() {
     }
     let report = unpack(tar.file("after", "x"), &dest);
     let special = SkipReason::Special;
-    let expected = ["3", "4", "6", "M", "~"].map(|name| (name.to_string(), special));
+    let expected = ["3", "4", "6", "M", "A"].map(|name| (name.to_string(), special));
     assert_eq!(skipped(&report), expected);
     assert_eq!(list(&dest), ["after"]);
 }

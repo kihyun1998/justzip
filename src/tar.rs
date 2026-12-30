@@ -140,6 +140,10 @@ impl<S: ByteStream> Tar<S> {
             }
             b'2' => Kind::SymbolicLink { target },
             b'3' | b'4' | b'6' => Kind::Special,
+            b'A' | b'M' => {
+                self.expect_data(size()?);
+                Kind::Special
+            }
             b'5' => Kind::Folder,
             b'D' => {
                 self.expect_data(size()?);
@@ -150,7 +154,7 @@ impl<S: ByteStream> Tar<S> {
                 self.read_old_sparse_map(header)?;
                 Kind::File
             }
-            0 | b'0' | b'7' => {
+            _ => {
                 self.expect_data(size()?);
                 if let Some(sparse) = attributes.sparse {
                     if let Some(name) = self.read_pax_sparse_map(sparse)? {
@@ -162,10 +166,6 @@ impl<S: ByteStream> Tar<S> {
                 } else {
                     Kind::File
                 }
-            }
-            _ => {
-                self.expect_data(size()?);
-                Kind::Special
             }
         };
         Ok(Entry {

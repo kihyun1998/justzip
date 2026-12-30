@@ -323,6 +323,29 @@ fn a_hard_link_that_records_a_size_may_or_may_not_have_data() {
 }
 
 #[test]
+fn an_entry_of_an_unknown_type_unpacks_as_a_regular_file() {
+    let temp = TempDir::new();
+    let dest = temp.join("out");
+    let entry = |kind, path, content| Entry {
+        kind,
+        path,
+        content,
+        ..Entry::default()
+    };
+    let tar = Tar::new()
+        .entry(entry(b'Q', b"data", &[1; 700]))
+        .entry(entry(b'~', b"empty", b""))
+        .entry(entry(b'Q', b"folder/", b""))
+        .file("after", "x");
+    let report = unpack(tar, &dest);
+    assert!(report.skipped().is_empty(), "{report:?}");
+    assert_eq!(list(&dest), ["after", "data", "empty", "folder/"]);
+    assert_eq!(fs::read(dest.join("data")).unwrap(), [1; 700]);
+    assert_eq!(fs::read(dest.join("empty")).unwrap(), b"");
+    assert_eq!(modified(&dest.join("data")), at(1_000_000_000));
+}
+
+#[test]
 fn headers_of_other_tar_programs_unpack() {
     let temp = TempDir::new();
     let dest = temp.join("out");

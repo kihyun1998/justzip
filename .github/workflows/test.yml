@@ -33,6 +33,9 @@ jobs:
       - run: cargo fmt --check
       - run: cargo fmt --check --manifest-path fuzz/Cargo.toml
       - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo check --locked --manifest-path fuzz/Cargo.toml
+        env:
+          RUSTFLAGS: --cfg fuzzing
       - run: cargo doc --locked --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
