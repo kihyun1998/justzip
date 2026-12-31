@@ -50,3 +50,10 @@ path = "fuzz_targets/deflate64.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "encrypted"
+path = "fuzz_targets/encrypted.rs"
+test = false
+doc = false
+bench = false

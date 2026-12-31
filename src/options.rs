@@ -31,6 +31,7 @@ pub struct Options<'a> {
     pub(crate) progress: Option<Progress<'a>>,
     pub(crate) decode_name: Option<DecodeName<'a>>,
     pub(crate) read_local_time: Option<ReadLocalTime<'a>>,
+    pub(crate) password: Option<Vec<u8>>,
 }
 
 impl<'a> Options<'a> {
@@ -44,6 +45,7 @@ impl<'a> Options<'a> {
             progress: None,
             decode_name: None,
             read_local_time: None,
+            password: None,
         }
     }
 
@@ -56,15 +58,62 @@ impl<'a> Options<'a> {
     }
 
     /// Whether to go on without the entries of a zip that are known beforehand
-    /// to be impossible to unpack: those in need of a password, or of a
-    /// compression or encryption method this library does not have. They are
-    /// then among [`Report::skipped`](crate::Report::skipped). Otherwise the
-    /// run fails with a list of them before it writes anything.
+    /// to be impossible to unpack: those in need of a password or of another
+    /// one than was given, or of a compression or encryption method this library
+    /// does not have. They are then among
+    /// [`Report::skipped`](crate::Report::skipped). Otherwise the run fails with
+    /// a list of them before it writes anything.
     ///
     /// A tar has no list of its entries, so this changes nothing for one.
     #[must_use]
     pub fn skip_unreadable_entries(mut self, skip: bool) -> Self {
         self.skip_unreadable_entries = skip;
+        self
+    }
+
+    /// Unpacks the encrypted entries of a zip with `password`: those protected
+    /// with ZipCrypto, which many programs call the legacy method, and with
+    /// WinZip's AES. A tar and a gz file are never encrypted, so this changes
+    /// nothing for them.
+    ///
+    /// The password is taken as bytes, because programs differ in how they
+    /// turn one with characters outside ASCII into bytes: some use UTF-8, others
+    /// the code page of the system. An app can try one after the other.
+    ///
+    /// Before anything is written, the password is checked against every
+    /// encrypted entry. Where there are some it does not fit, the run fails with
+    /// [`Error::WrongPassword`](crate::Error::WrongPassword) and their names. A
+    /// zip can hold entries with different passwords. With
+    /// [`skip_unreadable_entries`](Self::skip_unreadable_entries), those the
+    /// password fits are unpacked and the others are among
+    /// [`Report::skipped`](crate::Report::skipped); where it fits none, the run
+    /// fails all the same, since that is most likely a typing mistake.
+    ///
+    /// By chance, a wrong password passes this check for one entry in 256 with
+    /// ZipCrypto, and for one in 65,536 with AES. The content of the entry then
+    /// turns out not to be valid, and the whole run fails with
+    /// [`Error::WrongPasswordOrDamaged`](crate::Error::WrongPasswordOrDamaged).
+    /// This is likely where
+    /// [`skip_unreadable_entries`](Self::skip_unreadable_entries) is set and
+    /// hundreds of ZipCrypto entries have another password.
+    ///
+    /// ```no_run
+    /// use std::fs::File;
+    /// use justzip::{Error, Limits, Options};
+    ///
+    /// # fn main() -> Result<(), justzip::Error> {
+    /// let limits = Limits { max_bytes: 10_000_000_000, max_files: 100_000 };
+    /// let options = Options::new(limits).password("correct horse");
+    /// match justzip::unpack_zip(File::open("secret.zip")?, "secret", options) {
+    ///     Err(Error::WrongPassword { .. }) => println!("try again"),
+    ///     result => println!("{:?}", result?.skipped()),
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn password(mut self, password: impl Into<Vec<u8>>) -> Self {
+        self.password = Some(password.into());
         self
     }
 
@@ -125,9 +174,10 @@ impl<'a> Options<'a> {
 
     /// Calls `progress` again and again while unpacking, with the number of
     /// bytes of the archive read so far. Parts of a zip are read twice, so there
-    /// the number can reach the length of the archive early. Unpacking ends with
-    /// [`Error::Stopped`](crate::Error::Stopped) once it returns
-    /// [`ControlFlow::Break`].
+    /// the number can reach the length of the archive early, and with a
+    /// password it can come close to it before the first file is written.
+    /// Unpacking ends with [`Error::Stopped`](crate::Error::Stopped) once it
+    /// returns [`ControlFlow::Break`].
     #[must_use]
     pub fn on_progress(mut self, progress: impl FnMut(u64) -> ControlFlow<()> + 'a) -> Self {
         self.progress = Some(Box::new(progress));

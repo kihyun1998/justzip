@@ -48,7 +48,7 @@
 
 ## Progress
 
-- The app's callback runs each time input is read, after each entry of a zip's directory, after each piece of content, and after each entry. Empty files compress to almost nothing: without the last, 5,000 of them came out of one read, with one call.
+- The app's callback runs each time input is read, after each entry of a zip's directory, after the password is checked against an encrypted entry, after each piece of content, and after each entry. Empty files compress to almost nothing: without the last, 5,000 of them came out of one read, with one call.
 
 ## Cleaning up
 

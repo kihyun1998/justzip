@@ -35,6 +35,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod aes;
 mod crc32;
 mod deflate;
 mod destination;
@@ -45,9 +46,11 @@ mod error;
 #[allow(missing_docs)]
 pub mod fuzzing;
 mod gzip;
+mod hmac;
 mod name;
 mod options;
 mod report;
+mod sha1;
 mod stream;
 mod tar;
 mod time;

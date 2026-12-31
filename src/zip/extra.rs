@@ -51,6 +51,13 @@ impl<'b> LittleEndian<'b> {
 #[derive(Clone, Copy)]
 pub(super) struct Extra<'b>(pub(super) &'b [u8]);
 
+pub(super) struct AesField {
+    pub(super) version: u16,
+    pub(super) vendor: [u8; 2],
+    pub(super) strength: u8,
+    pub(super) method: u16,
+}
+
 impl<'b> Extra<'b> {
     fn field(&self, wanted: u16) -> Option<LittleEndian<'b>> {
         let mut rest = LittleEndian(self.0);
@@ -67,10 +74,14 @@ impl<'b> Extra<'b> {
         self.field(ZIP64)
     }
 
-    pub(super) fn method_inside_aes(&self) -> Option<u16> {
+    pub(super) fn aes(&self) -> Option<AesField> {
         let mut field = self.field(AES)?;
-        let _version_vendor_and_strength = field.bytes(5)?;
-        field.u16()
+        Some(AesField {
+            version: field.u16()?,
+            vendor: field.array()?,
+            strength: field.u8()?,
+            method: field.u16()?,
+        })
     }
 
     pub(super) fn unicode_path(&self, stored: &[u8]) -> Option<Vec<u8>> {

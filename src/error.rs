@@ -32,11 +32,31 @@ pub enum Error {
     /// Entries of a zip are encrypted. Nothing was written.
     ///
     /// Where other entries cannot be unpacked for another reason,
-    /// [`Error::UnsupportedEntries`] follows once a password is there.
+    /// [`Error::UnsupportedEntries`] follows once the right password is there.
     #[non_exhaustive]
     PasswordRequired {
         /// The encrypted entries, in the order of the archive.
         entries: Vec<EntryName>,
+    },
+    /// The password does not fit all encrypted entries of a zip. Nothing was
+    /// written.
+    #[non_exhaustive]
+    WrongPassword {
+        /// The entries it does not fit, in the order of the archive.
+        entries: Vec<EntryName>,
+    },
+    /// The password seemed to fit an encrypted entry of a zip, and then its
+    /// content was not valid. The entry was not unpacked.
+    ///
+    /// Either the entry is damaged or the password is wrong after all: what a
+    /// zip stores to check a password lets a wrong one through by chance, one in
+    /// 256 with ZipCrypto and one in 65,536 with AES.
+    #[non_exhaustive]
+    WrongPasswordOrDamaged {
+        /// The entry.
+        name: EntryName,
+        /// What was wrong, for a log rather than for a user.
+        detail: &'static str,
     },
     /// Entries of a zip use a compression or encryption method this library
     /// does not have. Nothing was written.
@@ -113,6 +133,16 @@ impl fmt::Display for Error {
             Self::Stopped => f.write_str("stopped by the app"),
             Self::PasswordRequired { entries } => {
                 write!(f, "{} encrypted entries need a password", entries.len())
+            }
+            Self::WrongPassword { entries } => {
+                write!(
+                    f,
+                    "the password does not fit {} encrypted entries",
+                    entries.len()
+                )
+            }
+            Self::WrongPasswordOrDamaged { name, detail } => {
+                write!(f, "wrong password, or {name} is damaged: {detail}")
             }
             Self::UnsupportedEntries { entries } => {
                 write!(

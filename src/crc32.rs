@@ -32,6 +32,10 @@ const fn tables() -> [[u32; 256]; 8] {
     tables
 }
 
+pub(crate) fn step(state: u32, byte: u8) -> u32 {
+    (state >> 8) ^ TABLES[0][((state ^ u32::from(byte)) & 0xff) as usize]
+}
+
 /// The CRC-32 of gzip (RFC 1952, section 8).
 #[derive(Default)]
 pub(crate) struct Crc32 {
@@ -63,7 +67,7 @@ impl Crc32 {
                 ^ TABLES[0][h as usize];
         }
         for &byte in chunks.remainder() {
-            state = (state >> 8) ^ TABLES[0][((state ^ u32::from(byte)) & 0xff) as usize];
+            state = step(state, byte);
         }
         self.value = !state;
     }

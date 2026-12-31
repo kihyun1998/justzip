@@ -104,9 +104,12 @@ pub enum SkipReason {
     NameTaken,
     /// It is encrypted, and there is no password.
     PasswordRequired,
+    /// It is encrypted, and the password does not fit it.
+    WrongPassword,
     /// It uses a compression method other than stored, DEFLATE and Deflate64.
     UnsupportedMethod,
-    /// It uses PKWARE's strong encryption.
+    /// It uses PKWARE's strong encryption, or a kind of WinZip's AES that is not
+    /// known.
     UnsupportedEncryption,
 }
 

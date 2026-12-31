@@ -182,3 +182,55 @@ EOF
 mv "$shared"/zip/{bsdtar,7zip-deflate64,explorer-cp949,powershell-5.1}.zip "$out/"
 mv "$shared/zip/encrypted.zip" "$out/7zip-encrypted.zip"
 mv "$shared/zip/lzma.zip" "$out/7zip-lzma.zip"
+
+mkdir "$shared/encrypted"
+cd "$shared/encrypted"
+mkdir secret
+printf 'hello\n' >secret/small.txt
+seq 400 >secret/text.txt
+: >secret/empty.txt
+touch -d '2001-02-03T04:05:06Z' secret/*.txt secret
+for method in aes128 aes256 zipcrypt; do
+    "$bsdtar" --format zip --options "zip:encryption=$method" --passphrase secret \
+        -cf "bsdtar-$method.zip" secret
+done
+"$sevenzip" a -tzip -psecret 7zip-zipcrypto.zip ./secret >/dev/null
+for bits in 128 192 256; do
+    cp -r --preserve=timestamps secret "aes$bits"
+    "$sevenzip" a -tzip -psecret "-mem=AES$bits" 7zip-aes.zip "./aes$bits" >/dev/null
+done
+"$sevenzip" a -tzip -pfirst -mem=AES256 7zip-two-passwords.zip ./secret/small.txt >/dev/null
+"$sevenzip" a -tzip -psecond 7zip-two-passwords.zip ./secret/text.txt >/dev/null
+printf '\003\000rest' >data-behind-deflate.bin
+"$sevenzip" a -tzip -psecret -mem=AES128 7zip-data-behind-deflate.zip data-behind-deflate.bin >/dev/null
+mv ./*.zip "$out/"
+
+cp -r --preserve=timestamps secret "$work/secret"
+cd "$work"
+chmod 755 secret
+chmod 644 secret/*.txt
+ln -s text.txt secret/link
+rm -f "$out/infozip-zipcrypto.zip"
+zip -qry -P secret "$out/infozip-zipcrypto.zip" secret
+zip -q - secret/small.txt secret/text.txt | cat >infozip-zipcloak.zip
+python3 -I - infozip-zipcloak.zip <<'EOF'
+import os
+import pty
+import sys
+
+child, terminal = pty.fork()
+if child == 0:
+    os.execvp("zipcloak", ["zipcloak", sys.argv[1]])
+for _ in range(2):
+    asked = b""
+    while b"password: " not in asked:
+        asked += os.read(terminal, 100)
+    os.write(terminal, b"secret\n")
+try:
+    while os.read(terminal, 1000):
+        pass
+except OSError:
+    pass
+sys.exit(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]))
+EOF
+mv infozip-zipcloak.zip "$out/"

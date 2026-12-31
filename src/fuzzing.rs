@@ -3,6 +3,7 @@ use crate::crc32::Crc32;
 use crate::deflate::{Deflate, Deflate64, Format, Inflate, Status};
 use crate::gzip::Gzip;
 use crate::stream::ByteStream;
+use crate::zip;
 
 pub fn inflate<'a>(
     pieces: impl Iterator<Item = &'a [u8]>,
@@ -69,4 +70,8 @@ pub fn checksum_and_size(method: u16, content: &[u8]) -> (u32, u32) {
         }
     };
     (checksum.value(), size)
+}
+
+pub fn encrypt(strength: u8, password: &[u8], check_byte: u8, content: &[u8]) -> Vec<u8> {
+    zip::encrypt(strength, password, check_byte, content)
 }

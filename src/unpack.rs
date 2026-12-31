@@ -150,11 +150,13 @@ pub fn unpack_tar(
 
 /// Unpacks a zip into the new folder `dest`.
 ///
-/// It reads content that is stored, or compressed with DEFLATE or Deflate64.
-/// `archive` is read from its start, wherever its position is.
+/// It reads content that is stored, or compressed with DEFLATE or Deflate64,
+/// and with a password ([`Options::password`]) also what is encrypted with
+/// ZipCrypto or WinZip's AES. `archive` is read from its start, wherever its
+/// position is.
 ///
-/// The names, sizes and methods of all entries are checked before anything is
-/// written. Names that are not UTF-8 go to the app's decoder
+/// The names, sizes and methods of all entries, and the password, are checked
+/// before anything is written. Names that are not UTF-8 go to the app's decoder
 /// ([`Options::decode_names`]), and without one are read as code page 437.
 /// Some programs for Windows, `Compress-Archive` of Windows PowerShell 5.1
 /// among them, write `\` between folders. It is read as `/` where the entry was
@@ -169,23 +171,29 @@ pub fn unpack_tar(
 ///
 /// # Errors
 ///
-/// Before anything is written: [`Error::PasswordRequired`] and
-/// [`Error::UnsupportedEntries`] with a list of the entries that cannot be
-/// unpacked, unless [`Options::skip_unreadable_entries`] is set, and
-/// [`Error::UnsafePath`]. [`Error::DestinationExists`] where anything is at
-/// `dest` already. After any error `dest` does not exist, unless it did before,
-/// completed files are kept ([`Options::keep_completed_files`]) or the error is
-/// [`Error::LeftBehind`].
+/// Before anything is written: [`Error::PasswordRequired`],
+/// [`Error::WrongPassword`] and [`Error::UnsupportedEntries`] with a list of
+/// the entries that cannot be unpacked, unless
+/// [`Options::skip_unreadable_entries`] is set, and [`Error::UnsafePath`]. A
+/// password that fits none of the encrypted entries is
+/// [`Error::WrongPassword`] even then.
+///
+/// [`Error::WrongPasswordOrDamaged`] where the content of an encrypted entry
+/// turns out not to be valid, and [`Error::DestinationExists`] where anything
+/// is at `dest` already. After any error `dest` does not exist, unless it did
+/// before, completed files are kept ([`Options::keep_completed_files`]) or the
+/// error is [`Error::LeftBehind`].
 pub fn unpack_zip(
     archive: impl Read + Seek,
     dest: impl AsRef<Path>,
     options: Options<'_>,
 ) -> Result<Report, Error> {
     let mut names = NameReader::new(options.decode_name);
-    let mut zip = Zip::new(archive, options.progress)?;
+    let mut zip = Zip::new(archive, options.progress, options.password.as_deref())?;
     let mut check = ZipCheck::new(options.limits, options.skip_unreadable_entries);
     let mut times = LocalTimes::new(options.read_local_time);
-    let entries = zip.entries(&mut names, &mut times, |entry| check.entry(entry))?;
+    let mut entries = zip.entries(&mut names, &mut times, |entry| check.entry(entry))?;
+    check_password(&mut zip, &mut entries, options.skip_unreadable_entries)?;
     check.finish()?;
     unpack_into_folder(
         dest.as_ref(),
@@ -247,6 +255,30 @@ impl ZipCheck {
         }
         Ok(())
     }
+}
+
+fn check_password<R: Read + Seek>(
+    zip: &mut Zip<'_, R>,
+    entries: &mut [zip::Entry],
+    skip_unreadable_entries: bool,
+) -> Result<(), Error> {
+    let mut fits_any = false;
+    let mut wrong = Vec::new();
+    for entry in entries {
+        match zip.password_fits(entry)? {
+            None => continue,
+            Some(true) => fits_any = true,
+            Some(false) => {
+                entry.obstacle = Some(SkipReason::WrongPassword);
+                wrong.push(entry.path.entry_name());
+            }
+        }
+        zip.show_progress()?;
+    }
+    if wrong.is_empty() || (skip_unreadable_entries && fits_any) {
+        return Ok(());
+    }
+    Err(Error::WrongPassword { entries: wrong })
 }
 
 fn unpack_zip_entries<R: Read + Seek>(

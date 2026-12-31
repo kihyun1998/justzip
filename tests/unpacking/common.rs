@@ -388,6 +388,10 @@ pub fn extra(id: u16, data: &[u8]) -> Vec<u8> {
     [&id.to_le_bytes(), &length.to_le_bytes(), data].concat()
 }
 
+pub fn aes_extra(strength: u8, method: u8) -> Vec<u8> {
+    extra(0x9901, &[2, 0, b'A', b'E', strength, method, 0])
+}
+
 pub fn crc32(bytes: &[u8]) -> u32 {
     !bytes.iter().fold(!0, |crc, &byte| {
         (0..8).fold(crc ^ u32::from(byte), |crc, _| {
@@ -398,6 +402,25 @@ pub fn crc32(bytes: &[u8]) -> u32 {
 
 pub fn try_unpack_zip(zip: &[u8], dest: &Path, options: Options<'_>) -> Result<Report, Error> {
     unpack_zip(Cursor::new(zip), dest, options)
+}
+
+pub fn unsupported_entries(error: Error) -> Vec<(String, SkipReason)> {
+    match error {
+        Error::UnsupportedEntries { entries, .. } => entries
+            .iter()
+            .map(|entry| (entry.name().to_string(), entry.reason()))
+            .collect(),
+        other => panic!("{other:?}"),
+    }
+}
+
+pub fn encrypted_entries(error: Error) -> Vec<String> {
+    match error {
+        Error::PasswordRequired { entries, .. } => {
+            entries.iter().map(ToString::to_string).collect()
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 pub const TREE_TIME: u64 = 981_173_106;

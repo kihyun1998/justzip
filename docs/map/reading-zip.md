@@ -1,14 +1,14 @@
 # Reading zip
 
-`src/zip.rs` turns a zip into entries. `src/zip/directory.rs` reads its central directory and `src/zip/extra.rs` the extra fields. The specification is PKWARE's APPNOTE; the extra fields of other makers are in `extrafld.txt` of Info-ZIP.
+`src/zip.rs` turns a zip into entries. `src/zip/directory.rs` reads its central directory, `src/zip/extra.rs` the extra fields, and `src/zip/encryption.rs` decrypts. The specification is PKWARE's APPNOTE; the extra fields of other makers are in `extrafld.txt` of Info-ZIP, and the AES encryption is specified by WinZip.
 
 ## What is trusted
 
-- Only the central directory counts. Of a local header we read the signature and the two lengths that lead to the content. The two can differ, and a program that checks one and unpacks the other can be led past its checks.
-- All entries are read and checked before the destination is made, each as it is read: paths, the number of files, folders with content, content that lies past the end of the archive, and methods that we cannot read.
+- Only the central directory counts. Of a local header we read the signature and the two lengths that lead to the content, and for ZipCrypto the three fields that hold the check byte (see *Encrypted entries*). The two can differ, and a program that checks one and unpacks the other can be led past its checks.
+- All entries are read and checked before the destination is made, each as it is read: paths, the number of files, folders with content, content that lies past the end of the archive, and methods that we cannot read. The password is checked after that, still before the destination is made.
 - `max_files` bounds the memory the list of entries takes. For that, an entry for the top folder counts from the second one on, and a stored name over 4,096 bytes is refused before it is decoded. When the number was checked only after the whole directory was read, 400,000 names in 18.8 MB took 69.5 MB with a limit of 10 (measured 2026-12-30).
 - A declared size reserves no memory and is not held against the app's limit. What is written counts. Entries can overlap, so that a small archive declares the same bytes many times; that ends at the limit too.
-- An entry ends as damaged where its checksum or its size is not the recorded one.
+- An entry whose checksum or size is not the recorded one fails the run. The error is `Damaged`, and for an encrypted entry the one named under *Encrypted entries*.
 
 ## Finding the directory
 
@@ -31,9 +31,45 @@ This does not cover a zip whose compressed content is over 4 GiB and recorded in
 | Flag bit 6 | `UnsupportedEncryption`: PKWARE's strong encryption |
 | A method other than 0, 8 and 9, encrypted or not | `UnsupportedMethod`: no password would help |
 | Method 99, WinZip's AES | Judged by the method in its extra field 0x9901 |
-| Flag bit 0 and a method we have | `PasswordRequired` |
+| Flag bit 0 and a method we have, and the app gave no password | `PasswordRequired` |
+| WinZip's AES with a version other than 1 and 2, a vendor other than `AE` or a strength other than 1 to 3 | `PasswordRequired` without a password, `UnsupportedEncryption` with one |
+| Encryption we have, and the password does not fit | `WrongPassword` |
 
-If both kinds are in one zip, the run fails with `PasswordRequired`. A folder has no content, so none of this applies to one.
+If a zip has several of these, `PasswordRequired` or `WrongPassword` is reported first, and the unsupported entries once the password fits. A folder has no content, so none of this applies to one.
+
+## Encrypted entries
+
+ZipCrypto (APPNOTE 6.1) puts a header of 12 bytes in front of the content. WinZip's AES, versions AE-1 and AE-2, puts a salt and a check value of 2 bytes in front and an authentication code of 10 bytes behind.
+
+### Is the password right
+
+The password is checked against every encrypted entry before the destination is made. A wrong one passes by chance, for 1 entry in 256 with ZipCrypto and 1 in 65,536 with AES. What is wrong with the content after that has two possible causes, so the error names both (`Error::WrongPasswordOrDamaged`).
+
+- The check byte of ZipCrypto is the last byte of the header. APPNOTE 6.1.6 compares it with the high byte of the CRC. Where flag bit 3 is set, which says that the CRC follows the content, `tar.exe` and Info-ZIP take the high byte of the MS-DOS time instead (`bsdtar-zipcrypt.zip` and `infozip-zipcrypto.zip` in `tests/fixtures`). 7-Zip 26.03 does not set the bit and takes the CRC. So bit 3 decides which one we compare with, and in this we depart from APPNOTE.
+- The flags, the time and the CRC for this come from the local header. `tests/fixtures/infozip-zipcloak.zip` was written as a stream and encrypted afterwards with `zipcloak`. Its check bytes are 0, as is the CRC in its local headers, while the central directory has the real CRC. With the values of the central directory the right password would be refused. A forged local header can change only whether a password seems to fit. The content is still held to the checksum and size of the central directory.
+- For AES the check value is the end of what PBKDF2 derives. The blocks of PBKDF2 do not depend on each other, so the check derives only the last one: half of the work for a key of 128 bits, a third for 192 and a quarter for 256.
+- With `skip_unreadable_entries`, a password that fits no encrypted entry still fails the run. An entry with a method we do not have does not count here, since its content is never read.
+- With that option, chance matters in a zip with many ZipCrypto entries. A wrong password passes for at least one of 200 entries in 54% of the cases, and of 400 in 79% (computed from 1 in 256). The run then ends with `WrongPasswordOrDamaged`: for a typing mistake instead of `WrongPassword`, and in a zip with two passwords also for the right one, though the entries it fits could be unpacked. In a zip with 400 entries for each of two passwords, one of the two failed in this way (measured 2026-12-31). An empty file that passes by chance is unpacked, since its content is right with any password.
+- The check costs one block, 0.5 ms for each AES entry. For 10,000 files of 100 bytes it took 4.8 s with AES-256 and 0.02 s with ZipCrypto. The app's callback runs after each entry, so the app can stop meanwhile. Input is read in pieces of up to 64 KiB, and what is read for the check counts as progress: with 1,000 encrypted files of 10 KB, progress stood at 94% of the zip's length before anything was written, and at 1.1% without encryption, from reading the directory. Each entry counts towards `max_files`, so that bounds how long an archive can make the check last. Unpacking then derives all blocks: 200 files of 100 bytes took 0.69 s as a whole with AES-256, 0.48 s with AES-128 and 0.11 s without encryption (measured 2026-12-31, medians of 3 to 5 runs, i7-14700K, Windows).
+
+### Content
+
+- The counter of AES in CTR mode starts at 1 and is little-endian. The WinZip specification does not say so. We read it in libarchive and in the crate zip, and the samples of 7-Zip and `tar.exe` unpack to the originals with it.
+- The authentication code covers the encrypted bytes, also those behind the end of the DEFLATE data, so they are read to the end. It is compared after the entry was written, because the content is not held in memory. A file is removed where the code does not match, and a link is only made after it did.
+- The code does not cover the names, times and sizes of the central directory.
+- AE-1 has a CRC, and it is checked. AE-2 has none: the field should be 0, and is not read.
+
+### Odd entries
+
+- An encrypted entry that takes no bytes in the archive is an empty file. WinZip's specification asks for the salt and the codes even for an empty file. We accept an entry without them, since there is no content that could be wrong. Where they are present, they are checked.
+- Any other entry that is too short for what its encryption adds is damaged, and the run fails before anything is written.
+- The target of an encrypted link is encrypted like the content of a file.
+- Devices are skipped as such, and the password is not checked against them.
+
+### What is not protected
+
+- The tables of AES are read at places that depend on the key. The time this takes can tell another program on the same machine something about the key.
+- The password and the keys stay in memory after the run until that memory is used again. Without `unsafe` or a dependency they cannot be wiped reliably.
 
 ## Names
 
@@ -75,4 +111,4 @@ The app is asked for each time and not for one offset, because a zone with dayli
 
 ## Sample archives
 
-`tests/fixtures/make.sh` makes them with Info-ZIP, Python, 7-Zip, and the `tar.exe`, Explorer and Windows PowerShell 5.1 of Windows. It has to run on a Windows whose code page is CP949 and whose time zone is that of Korea. `bsdtar.zip` lacks `hello.txt`: `tar.exe` refused its hard-linked data.
+`tests/fixtures/make.sh` makes them with Info-ZIP, Python, 7-Zip, and the `tar.exe`, Explorer and Windows PowerShell 5.1 of Windows. It has to run on a Windows whose code page is CP949 and whose time zone is that of Korea. `bsdtar.zip` lacks `hello.txt`: `tar.exe` refused its hard-linked data. The password of the encrypted samples is `secret`; `7zip-two-passwords.zip` has `first` for one entry and `second` for the other.

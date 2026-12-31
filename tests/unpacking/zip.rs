@@ -7,9 +7,10 @@ use std::time::Duration;
 use justzip::{Error, Limit, LocalTime, RenameReason, Report, SkipReason, unpack_zip};
 
 use crate::common::{
-    DOS, KOREAN, PATHS_THAT_LEAVE, TREE_TIME, TempDir, UNIX, Zip, ZipEntry, at, big, bytes,
-    check_permissions, check_tree, content, cp949, crc32, extra, fixture, ignores_case, limited,
-    list, modified, options, renamed, skipped, stop_after, try_unpack_zip,
+    DOS, KOREAN, PATHS_THAT_LEAVE, TREE_TIME, TempDir, UNIX, Zip, ZipEntry, aes_extra, at, big,
+    bytes, check_permissions, check_tree, content, cp949, crc32, encrypted_entries, extra, fixture,
+    ignores_case, limited, list, modified, options, renamed, skipped, stop_after, try_unpack_zip,
+    unsupported_entries,
 };
 
 const SYMBOLIC_LINK: u32 = 0o120_777 << 16;
@@ -30,25 +31,6 @@ fn is_damaged(zip: &[u8]) -> bool {
     match refused(zip) {
         Error::Damaged { .. } => true,
         Error::Unsupported { .. } => false,
-        other => panic!("{other:?}"),
-    }
-}
-
-fn unsupported_entries(error: Error) -> Vec<(String, SkipReason)> {
-    match error {
-        Error::UnsupportedEntries { entries, .. } => entries
-            .iter()
-            .map(|entry| (entry.name().to_string(), entry.reason()))
-            .collect(),
-        other => panic!("{other:?}"),
-    }
-}
-
-fn encrypted_entries(error: Error) -> Vec<String> {
-    match error {
-        Error::PasswordRequired { entries, .. } => {
-            entries.iter().map(ToString::to_string).collect()
-        }
         other => panic!("{other:?}"),
     }
 }
@@ -412,7 +394,6 @@ fn an_encrypted_entry_is_reported_before_anything_is_written() {
 
 #[test]
 fn what_no_password_would_open_is_not_reported_as_encrypted() {
-    let aes = |method: u8| extra(0x9901, &[2, 0, b'A', b'E', 3, method, 0]);
     let entry = |path, flags, method, extra| ZipEntry {
         path,
         flags,
@@ -421,7 +402,7 @@ fn what_no_password_would_open_is_not_reported_as_encrypted() {
         content: b"twelve bytes and more",
         ..ZipEntry::default()
     };
-    let (aes_deflate, aes_lzma) = (aes(8), aes(14));
+    let (aes_deflate, aes_lzma) = (aes_extra(3, 8), aes_extra(3, 14));
     let (method, encryption) = (
         SkipReason::UnsupportedMethod,
         SkipReason::UnsupportedEncryption,
