@@ -6,10 +6,16 @@ use crate::{EntryName, Error, RenameReason};
 /// The longest path Linux takes (`PATH_MAX` in `linux/limits.h`).
 pub(crate) const MAX_PATH: usize = 4096;
 
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ArchivePath {
+    pub(crate) text: Vec<u8>,
+    stored: Option<Box<[u8]>>,
+}
+
 #[derive(Debug)]
 pub(crate) struct LocalPath {
     pub(crate) names: Vec<OsString>,
-    pub(crate) stored: Vec<u8>,
+    pub(crate) path: ArchivePath,
     pub(crate) renamed: Option<RenameReason>,
 }
 
@@ -17,6 +23,31 @@ pub(crate) struct LocalPath {
 pub(crate) enum Step {
     Up,
     Into(OsString),
+}
+
+impl ArchivePath {
+    pub(crate) fn new(text: Vec<u8>, stored: Vec<u8>) -> Self {
+        let stored = (stored != text).then(|| stored.into_boxed_slice());
+        Self { text, stored }
+    }
+
+    pub(crate) fn normalized(&self) -> Option<Self> {
+        Some(self.joined(&parts_inside(&self.text)?))
+    }
+
+    fn joined(&self, text_parts: &[&[u8]]) -> Self {
+        let text = text_parts.join(&b'/');
+        let Some(stored) = &self.stored else {
+            return Self { text, stored: None };
+        };
+        let parts = parts_inside(stored);
+        let stored = parts.map_or_else(|| stored.to_vec(), |parts| parts.join(&b'/'));
+        Self::new(text, stored)
+    }
+
+    pub(crate) fn entry_name(&self) -> EntryName {
+        EntryName::new(&*self.text)
+    }
 }
 
 impl LocalPath {
@@ -35,14 +66,31 @@ pub(crate) fn check_length(path: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
-pub(crate) fn local_path(path: &[u8]) -> Result<LocalPath, Error> {
-    check_length(path)?;
+pub(crate) fn local_path(path: &ArchivePath) -> Result<LocalPath, Error> {
+    check_length(&path.text)?;
+    path.stored.as_deref().map_or(Ok(()), check_length)?;
     path_inside(path).ok_or_else(|| Error::UnsafePath {
-        name: EntryName::new(path),
+        name: path.entry_name(),
     })
 }
 
-fn path_inside(path: &[u8]) -> Option<LocalPath> {
+fn path_inside(path: &ArchivePath) -> Option<LocalPath> {
+    let parts = parts_inside(&path.text)?;
+    let mut renamed = None;
+    let mut names = Vec::with_capacity(parts.len());
+    for part in &parts {
+        let (name, reason) = local_name(part);
+        names.push(name);
+        renamed = renamed.or(reason);
+    }
+    Some(LocalPath {
+        names,
+        path: path.joined(&parts),
+        renamed,
+    })
+}
+
+fn parts_inside(path: &[u8]) -> Option<Vec<&[u8]>> {
     if is_absolute(path) {
         return None;
     }
@@ -61,18 +109,7 @@ fn path_inside(path: &[u8]) -> Option<LocalPath> {
             _ => parts.push(part),
         }
     }
-    let mut renamed = None;
-    let mut names = Vec::with_capacity(parts.len());
-    for part in &parts {
-        let (name, reason) = local_name(part);
-        names.push(name);
-        renamed = renamed.or(reason);
-    }
-    Some(LocalPath {
-        names,
-        stored: parts.join(&b'/'),
-        renamed,
-    })
+    Some(parts)
 }
 
 pub(crate) fn target_steps(target: &[u8]) -> Option<Vec<Step>> {

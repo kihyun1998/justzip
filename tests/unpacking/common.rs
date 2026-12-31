@@ -1,10 +1,11 @@
 use std::fs::{self, File};
 use std::io::{Cursor, Read};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime};
 
-use justzip::{Error, Limits, Options, Report, SkipReason, unpack_tar, unpack_zip};
+use justzip::{Error, Limits, Options, RenameReason, Report, SkipReason, unpack_tar, unpack_zip};
 
 const PREFIX: &str = "justzip-test-";
 
@@ -397,4 +398,136 @@ pub fn crc32(bytes: &[u8]) -> u32 {
 
 pub fn try_unpack_zip(zip: &[u8], dest: &Path, options: Options<'_>) -> Result<Report, Error> {
     unpack_zip(Cursor::new(zip), dest, options)
+}
+
+pub const TREE_TIME: u64 = 981_173_106;
+
+pub fn big() -> Vec<u8> {
+    (0..100_000u64).map(|i| (i * i / 7 % 251) as u8).collect()
+}
+
+pub fn check_tree(dest: &Path, korean: &str) {
+    let long_dir = format!("tree/{}/{}/", "d".repeat(60), "e".repeat(60));
+    let long_file = format!("{long_dir}{}", "f".repeat(70));
+    let mut expected = vec![
+        "tree/".to_string(),
+        "tree/big.bin".into(),
+        format!("tree/{}/", "d".repeat(60)),
+        long_dir.clone(),
+        long_file.clone(),
+        "tree/empty".into(),
+        "tree/hard".into(),
+        "tree/hello.txt".into(),
+        "tree/link".into(),
+        "tree/run.sh".into(),
+        format!("tree/{korean}"),
+    ];
+    expected.sort();
+    assert_eq!(list(dest), expected);
+
+    let read = |name: &str| fs::read(dest.join(name)).unwrap();
+    assert_eq!(read("tree/hello.txt"), b"hello\n");
+    assert_eq!(read("tree/hard"), b"hello\n");
+    assert_eq!(read("tree/run.sh"), b"#!/bin/sh\necho run\n");
+    assert_eq!(read("tree/empty"), b"");
+    assert_eq!(read(&long_file), b"long\n");
+    assert_eq!(read(&format!("tree/{korean}")), b"korean\n");
+    assert!(read("tree/big.bin") == big());
+    assert_eq!(
+        fs::read_link(dest.join("tree/link")).unwrap(),
+        Path::new("hello.txt")
+    );
+    assert_eq!(read("tree/link"), b"hello\n");
+
+    assert_eq!(modified(&dest.join("tree")), at(1_015_218_367));
+    for name in [
+        "tree/hello.txt",
+        "tree/big.bin",
+        "tree/empty",
+        &long_dir,
+        &long_file,
+    ] {
+        assert_eq!(modified(&dest.join(name)), at(TREE_TIME), "{name}");
+    }
+}
+
+pub fn check_permissions(dest: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for (name, executable) in [("tree/run.sh", true), ("tree/hello.txt", false)] {
+            let mode = fs::metadata(dest.join(name)).unwrap().permissions().mode();
+            assert_eq!(mode & 0o100 != 0, executable, "{name} {mode:o}");
+        }
+    }
+    let _ = dest;
+}
+
+pub fn content(size: usize) -> String {
+    (0..size)
+        .map(|i| char::from(b'a' + (i % 26) as u8))
+        .collect()
+}
+
+pub fn stop_after(calls: u32) -> impl FnMut(u64) -> ControlFlow<()> {
+    let mut left = calls;
+    move |_| {
+        if left == 0 {
+            return ControlFlow::Break(());
+        }
+        left -= 1;
+        ControlFlow::Continue(())
+    }
+}
+
+pub fn limited(max_bytes: u64, max_files: u64) -> Options<'static> {
+    Options::new(Limits {
+        max_bytes,
+        max_files,
+    })
+}
+
+pub const PATHS_THAT_LEAVE: &[&str] = &[
+    "../evil",
+    "..",
+    "a/../../evil",
+    "a/b/../../../evil",
+    "/evil",
+    "//server/share/evil",
+    "C:/evil",
+    "c:\\evil",
+    "\\\\server\\share\\evil",
+    #[cfg(windows)]
+    "\\evil",
+    #[cfg(windows)]
+    "..\\evil",
+    #[cfg(windows)]
+    "a/..\\../evil",
+    #[cfg(windows)]
+    ".\\..\\evil",
+];
+
+pub fn renamed(report: &Report) -> Vec<(String, String, RenameReason)> {
+    let renamed = report.renamed().iter();
+    renamed
+        .map(|entry| {
+            let path = entry.path().to_str().unwrap().replace('\\', "/");
+            (entry.name().to_string(), path, entry.reason())
+        })
+        .collect()
+}
+
+pub const KOREAN: &[u8] = b"\xc7\xd1\xb1\xdb";
+
+pub fn cp949(name: &[u8]) -> Option<String> {
+    let at = name.windows(4).position(|bytes| bytes == KOREAN)?;
+    let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).unwrap();
+    Some(text(&name[..at]) + "한글" + &text(&name[at + 4..]))
+}
+
+pub fn ignores_case(temp: &TempDir) -> bool {
+    fs::write(temp.join("probe"), "").unwrap();
+    let ignores = temp.join("PROBE").exists();
+    fs::remove_file(temp.join("probe")).unwrap();
+    ignores
 }

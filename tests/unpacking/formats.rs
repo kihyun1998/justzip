@@ -1,16 +1,12 @@
 use std::fs::{self, File};
-use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use justzip::{Error, GzContent, Report, inspect_gz, unpack_gz, unpack_tar, unpack_tar_gz};
 
-use crate::common::{Entry, Tar, TempDir, at, bytes, fixture, list, modified, options, unpack};
-
-pub const TREE_TIME: u64 = 981_173_106;
-
-pub fn big() -> Vec<u8> {
-    (0..100_000u64).map(|i| (i * i / 7 % 251) as u8).collect()
-}
+use crate::common::{
+    Entry, TREE_TIME, Tar, TempDir, at, big, bytes, check_permissions, check_tree, fixture, list,
+    modified, options, unpack,
+};
 
 fn unpack_single(name: &str) -> (Vec<u8>, SystemTime) {
     let temp = TempDir::new();
@@ -128,63 +124,6 @@ fn zeros_after_a_gz_file_are_ignored_and_anything_else_is_damage() {
     let mut gz = bytes("notes.gz");
     gz.extend_from_slice(b"trailing");
     assert!(damaged(unpack_gz(&gz[..], temp.join("out"), options())));
-}
-
-pub fn check_tree(dest: &Path, korean: &str) {
-    let long_dir = format!("tree/{}/{}/", "d".repeat(60), "e".repeat(60));
-    let long_file = format!("{long_dir}{}", "f".repeat(70));
-    let mut expected = vec![
-        "tree/".to_string(),
-        "tree/big.bin".into(),
-        format!("tree/{}/", "d".repeat(60)),
-        long_dir.clone(),
-        long_file.clone(),
-        "tree/empty".into(),
-        "tree/hard".into(),
-        "tree/hello.txt".into(),
-        "tree/link".into(),
-        "tree/run.sh".into(),
-        format!("tree/{korean}"),
-    ];
-    expected.sort();
-    assert_eq!(list(dest), expected);
-
-    let read = |name: &str| fs::read(dest.join(name)).unwrap();
-    assert_eq!(read("tree/hello.txt"), b"hello\n");
-    assert_eq!(read("tree/hard"), b"hello\n");
-    assert_eq!(read("tree/run.sh"), b"#!/bin/sh\necho run\n");
-    assert_eq!(read("tree/empty"), b"");
-    assert_eq!(read(&long_file), b"long\n");
-    assert_eq!(read(&format!("tree/{korean}")), b"korean\n");
-    assert!(read("tree/big.bin") == big());
-    assert_eq!(
-        fs::read_link(dest.join("tree/link")).unwrap(),
-        Path::new("hello.txt")
-    );
-    assert_eq!(read("tree/link"), b"hello\n");
-
-    assert_eq!(modified(&dest.join("tree")), at(1_015_218_367));
-    for name in [
-        "tree/hello.txt",
-        "tree/big.bin",
-        "tree/empty",
-        &long_dir,
-        &long_file,
-    ] {
-        assert_eq!(modified(&dest.join(name)), at(TREE_TIME), "{name}");
-    }
-}
-
-pub fn check_permissions(dest: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        for (name, executable) in [("tree/run.sh", true), ("tree/hello.txt", false)] {
-            let mode = fs::metadata(dest.join(name)).unwrap().permissions().mode();
-            assert_eq!(mode & 0o100 != 0, executable, "{name} {mode:o}");
-        }
-    }
-    let _ = dest;
 }
 
 #[test]

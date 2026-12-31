@@ -82,18 +82,14 @@ pub(super) fn read<R: Read + Seek>(
     let mut header = [0; HEADER_LENGTH];
     let mut variable = Vec::new();
     while source.read_full(&mut header)? == HEADER_LENGTH && header.starts_with(HEADER) {
-        let (mut record, lengths) =
-            parse_header(&header[HEADER.len()..]).ok_or_else(does_not_fit)?;
+        let lengths = variable_lengths(&header);
         variable.resize(lengths.iter().sum(), 0);
         if source.read_full(&mut variable)? < variable.len() {
             return Err(does_not_fit());
         }
         let (name, rest) = variable.split_at(lengths[0]);
-        record.name = name;
-        record.extra = Extra(&rest[..lengths[1]]);
-        record.read_zip64()?;
-        record.header = (record.header.checked_add(moved_by)).ok_or_else(does_not_fit)?;
-        each(record)?;
+        let extra = Extra(&rest[..lengths[1]]);
+        each(Record::new(&header, name, extra, moved_by)?)?;
         source.show_progress()?;
         count += 1;
     }
@@ -128,17 +124,16 @@ fn find_end<R: Read + Seek>(source: &mut Source<'_, R>) -> Result<End, Error> {
     let longest = (END_LENGTH + LONGEST_COMMENT) as u64;
     let tail_start = source.length().saturating_sub(longest);
     let tail = read_up_to(source, tail_start, END_LENGTH + LONGEST_COMMENT)?;
-    let (index, mut end) = (0..tail.len())
+    let end = (0..tail.len())
         .rev()
-        .find_map(|index| Some((index, parse_end(&tail[index..])?)))
+        .find_map(|index| parse_end(&tail[index..], tail_start + index as u64))
         .ok_or_else(|| Error::damaged("the archive is not a zip, or its end is missing"))?;
-    end.directory_end = tail_start + index as u64;
 
     Ok(find_zip64_end(source, end.directory_end)?.unwrap_or(end))
 }
 
 /// APPNOTE, section 4.3.16.
-fn parse_end(bytes: &[u8]) -> Option<End> {
+fn parse_end(bytes: &[u8], at: u64) -> Option<End> {
     let mut fields = LittleEndian(bytes.strip_prefix(END)?);
     let disks = [fields.u16()?.into(), fields.u16()?.into()];
     let _count_on_this_disk = fields.u16()?;
@@ -148,7 +143,7 @@ fn parse_end(bytes: &[u8]) -> Option<End> {
         count_mask: 0xffff,
         size: fields.u32()?.into(),
         offset: fields.u32()?.into(),
-        directory_end: 0,
+        directory_end: at,
     };
     let comment = fields.u16()?;
     fields.bytes(comment.into()).map(|_| end)
@@ -168,11 +163,10 @@ fn find_zip64_end<R: Read + Seek>(
     let before_locator = locator_at.saturating_sub(ZIP64_END_LENGTH as u64);
     for at in [recorded, before_locator] {
         let record = read_up_to(source, at, ZIP64_END_LENGTH)?;
-        if let Some((mut end, is_directory_hidden)) = parse_zip64_end(&record) {
+        if let Some((end, is_directory_hidden)) = parse_zip64_end(&record, at) {
             if is_directory_hidden {
                 return Err(Error::unsupported("a zip whose directory is encrypted"));
             }
-            end.directory_end = at;
             return Ok(Some(end));
         }
     }
@@ -187,7 +181,7 @@ fn parse_zip64_locator(bytes: &[u8]) -> Option<u64> {
 }
 
 /// APPNOTE, section 4.3.14.
-fn parse_zip64_end(bytes: &[u8]) -> Option<(End, bool)> {
+fn parse_zip64_end(bytes: &[u8], at: u64) -> Option<(End, bool)> {
     let mut fields = LittleEndian(bytes.strip_prefix(ZIP64_END)?);
     let size = fields.u64()?;
     let _version_made_by = fields.u16()?;
@@ -200,58 +194,57 @@ fn parse_zip64_end(bytes: &[u8]) -> Option<(End, bool)> {
         count_mask: u64::MAX,
         size: fields.u64()?,
         offset: fields.u64()?,
-        directory_end: 0,
+        directory_end: at,
     };
     let is_directory_hidden = version_needed >= DIRECTORY_ENCRYPTION && size > PLAIN_ZIP64_END_SIZE;
     Some((end, is_directory_hidden))
 }
 
-fn parse_header<'b>(bytes: &[u8]) -> Option<(Record<'b>, [usize; 3])> {
-    let mut fields = LittleEndian(bytes);
-    let _version = fields.u8()?;
-    let host = fields.u8()?;
-    let _version_needed = fields.u16()?;
-    let (flags, method) = (fields.u16()?, fields.u16()?);
-    let (time, date) = (fields.u16()?, fields.u16()?);
-    let checksum = fields.u32()?;
-    let (stored, size) = (fields.u32()?, fields.u32()?);
-    let lengths = [fields.u16()?, fields.u16()?, fields.u16()?].map(usize::from);
-    let (_disk, _internal_attributes) = (fields.u16()?, fields.u16()?);
-    let record = Record {
-        host,
-        flags,
-        method,
-        time,
-        date,
-        checksum,
-        stored: stored.into(),
-        size: Size::Low(size),
-        attributes: fields.u32()?,
-        header: fields.u32()?.into(),
-        name: &[],
-        extra: Extra(&[]),
-    };
-    Some((record, lengths))
+fn variable_lengths(header: &[u8; HEADER_LENGTH]) -> [usize; 3] {
+    [28, 30, 32].map(|at| u16_at(header, at).into())
 }
 
-impl Record<'_> {
-    /// Takes the numbers that do not fit the header from the zip64 field, which
-    /// holds only those (APPNOTE, section 4.5.3).
-    fn read_zip64(&mut self) -> Result<(), Error> {
-        let Some(mut field) = self.extra.zip64() else {
-            return Ok(());
+fn u16_at(header: &[u8; HEADER_LENGTH], at: usize) -> u16 {
+    u16::from_le_bytes([header[at], header[at + 1]])
+}
+
+fn u32_at(header: &[u8; HEADER_LENGTH], at: usize) -> u32 {
+    u32::from(u16_at(header, at)) | u32::from(u16_at(header, at + 2)) << 16
+}
+
+impl<'b> Record<'b> {
+    /// Numbers that do not fit the header are in the zip64 field, which holds
+    /// only those (APPNOTE, section 4.5.3).
+    fn new(
+        header: &[u8; HEADER_LENGTH],
+        name: &'b [u8],
+        extra: Extra<'b>,
+        moved_by: u64,
+    ) -> Result<Self, Error> {
+        let mut zip64 = extra.zip64();
+        let mut from_zip64 = |number: u32| match &mut zip64 {
+            Some(field) if number == u32::MAX => (field.u64())
+                .ok_or_else(|| Error::damaged("the zip64 field of an entry is too short"))
+                .map(Some),
+            _ => Ok(None),
         };
-        let mut next = || {
-            (field.u64()).ok_or_else(|| Error::damaged("the zip64 field of an entry is too short"))
-        };
-        if matches!(self.size, Size::Low(u32::MAX)) {
-            self.size = Size::Whole(next()?);
-        }
-        for number in [&mut self.stored, &mut self.header] {
-            if *number == u32::MAX.into() {
-                *number = next()?;
-            }
-        }
-        Ok(())
+        let [stored, size, offset] = [20, 24, 42].map(|at| u32_at(header, at));
+        let size = from_zip64(size)?.map_or(Size::Low(size), Size::Whole);
+        let stored = from_zip64(stored)?.unwrap_or(stored.into());
+        let offset = from_zip64(offset)?.unwrap_or(offset.into());
+        Ok(Self {
+            host: header[5],
+            flags: u16_at(header, 8),
+            method: u16_at(header, 10),
+            time: u16_at(header, 12),
+            date: u16_at(header, 14),
+            checksum: u32_at(header, 16),
+            stored,
+            size,
+            header: offset.checked_add(moved_by).ok_or_else(does_not_fit)?,
+            attributes: u32_at(header, 38),
+            name,
+            extra,
+        })
     }
 }

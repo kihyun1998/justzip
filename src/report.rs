@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 
 /// A name in an archive: the bytes the archive stores, in whatever encoding its
 /// maker used, or UTF-8 where the name was decoded (see
-/// [`Options::decode_names`](crate::Options::decode_names)).
+/// [`Options::decode_names`](crate::Options::decode_names)). Where `\` in a zip
+/// was read as `/`, it has `/`.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct EntryName(Vec<u8>);
 
@@ -98,8 +99,8 @@ pub enum SkipReason {
     /// volumes or an access list.
     Special,
     /// Something else that was unpacked is in its place: an entry with another
-    /// name that the file system takes for the same, a folder that is not
-    /// empty, or a file where a folder is needed.
+    /// name that the file system takes for the same, or that is read as the same
+    /// text, a folder that is not empty, or a file where a folder is needed.
     NameTaken,
     /// It is encrypted, and there is no password.
     PasswordRequired,

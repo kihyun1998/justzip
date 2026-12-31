@@ -8,6 +8,7 @@ use crate::gzip::Gzip;
 use crate::options::Progress;
 use crate::stream::{ByteStream, Source};
 use crate::tar::{self, Entry, Kind, Piece, Tar};
+use crate::time::LocalTimes;
 use crate::zip::{self, Zip};
 use crate::{EntryName, Error, Limits, Options, Report, SkipReason, Skipped};
 
@@ -155,11 +156,16 @@ pub fn unpack_tar(
 /// The names, sizes and methods of all entries are checked before anything is
 /// written. Names that are not UTF-8 go to the app's decoder
 /// ([`Options::decode_names`]), and without one are read as code page 437.
+/// Some programs for Windows, `Compress-Archive` of Windows PowerShell 5.1
+/// among them, write `\` between folders. It is read as `/` where the entry was
+/// made on MS-DOS or Windows and its name has no `/`, but not in a name that is
+/// read as code page 437, where it can be half of a character.
 ///
 /// Modification times and permissions are restored as [`unpack_tar_gz`] does,
 /// where the zip holds them. Some programs, Windows Explorer among them, store
 /// only the local time of the computer that made the zip, without its time
-/// zone. Such a time is taken for UTC, so it is off by that zone's offset.
+/// zone. Such a time goes to the app ([`Options::read_local_times`]), and is
+/// otherwise taken for UTC, so it is off by that zone's offset.
 ///
 /// # Errors
 ///
@@ -178,7 +184,8 @@ pub fn unpack_zip(
     let mut names = NameReader::new(options.decode_name);
     let mut zip = Zip::new(archive, options.progress)?;
     let mut check = ZipCheck::new(options.limits, options.skip_unreadable_entries);
-    let entries = zip.entries(&mut names, |entry| check.entry(entry))?;
+    let mut times = LocalTimes::new(options.read_local_time);
+    let entries = zip.entries(&mut names, &mut times, |entry| check.entry(entry))?;
     check.finish()?;
     unpack_into_folder(
         dest.as_ref(),
@@ -218,7 +225,7 @@ impl ZipCheck {
         let Some(reason) = entry.obstacle.filter(|_| !self.skip_unreadable_entries) else {
             return Ok(());
         };
-        let name = EntryName::new(&*entry.path);
+        let name = entry.path.entry_name();
         if reason == SkipReason::PasswordRequired {
             self.encrypted.push(name);
         } else {
@@ -317,7 +324,7 @@ fn unpack_tar_entries<S: ByteStream>(
         modified,
     }) = tar.next_entry()?
     {
-        let path = names.tar_name(path);
+        let path = names.tar_path(path);
         match kind {
             Kind::File { unknown_type } => {
                 if folder.begin_file(&path, mode, modified, unknown_type)? {
@@ -329,7 +336,7 @@ fn unpack_tar_entries<S: ByteStream>(
             Kind::SymbolicLink { target } => {
                 folder.symbolic_link(&path, &names.tar_name(target))?;
             }
-            Kind::HardLink { target } => folder.hard_link(&path, &names.tar_name(target))?,
+            Kind::HardLink { target } => folder.hard_link(&path, &names.tar_path(target))?,
             Kind::Special => folder.skip_entry(&path, SkipReason::Special)?,
         }
         tar.show_progress()?;

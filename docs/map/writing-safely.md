@@ -23,6 +23,9 @@
 
 - The later entry wins, as in other tools. It is written beside the earlier one under a spare name and takes its place once it is complete, so an entry that is skipped or cut short does not cost the earlier one.
 - Two different names that the file system takes for one (`A.txt` and `a.txt` on Windows and macOS, or a name that was changed) are not the same entry. The first is kept and the second is skipped and reported.
+- Neither are two entries whose stored names differ and are read as one text. A decoder that puts U+FFFD in for what it cannot read does that. If they counted as one entry, the later file would replace the earlier one without a word. The rule covers every way to one text: the decoder, code page 437, and `\` read as `/`. `a` and `./a` are still one name.
+- A hard link to an entry that was skipped for this is skipped too. By its text it would lead to the file that was kept, and get the wrong content.
+- For this the stored name is held beside the text wherever the two differ. For 100,000 files with names of 42 bytes, of which 20 are Korean in CP949, a run took 48.5 MB of heap at its peak instead of 35.9 MB. With names that need no decoder it took 36.5 MB instead of 31.7 MB (measured 2026-12-31, Linux). A stored name over 4,096 bytes is refused even if its text is short, so `max_files` still bounds the memory.
 
 ## Names
 

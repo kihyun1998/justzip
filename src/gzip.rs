@@ -1,11 +1,12 @@
 use std::io::Read;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use crate::Error;
 use crate::crc32::Crc32;
 use crate::deflate::Inflate;
 use crate::options::Progress;
 use crate::stream::{ByteStream, Source};
+use crate::time::since_1970;
 
 const MAGIC: [u8; 2] = [0x1f, 0x8b];
 const DEFLATE: u8 = 8;
@@ -188,7 +189,7 @@ fn read_header(source: &mut impl ByteStream) -> Result<Header, Error> {
     }
     let modified = match u32::from_le_bytes([a, b, c, d]) {
         0 => None,
-        seconds => Some(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds.into())),
+        seconds => since_1970(seconds.into(), 0),
     };
     Ok(Header { name, modified })
 }

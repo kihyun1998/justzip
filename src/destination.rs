@@ -14,7 +14,7 @@ use system::{
     lead_to_folder, make_folder, make_link, remove_leaf, remove_tree, retry, set_folder_time,
 };
 
-use crate::name::{self, LocalPath, MAX_PATH, Step};
+use crate::name::{self, ArchivePath, LocalPath, MAX_PATH, Step};
 use crate::{Converted, EntryName, Error, Limit, Limits, Renamed, Report, SkipReason, Skipped};
 
 /// The most links followed on the way to one file, as many as Linux follows.
@@ -47,7 +47,7 @@ impl Budget {
         Ok(())
     }
 
-    pub(crate) fn check_and_count(&mut self, path: &[u8]) -> Result<LocalPath, Error> {
+    pub(crate) fn check_and_count(&mut self, path: &ArchivePath) -> Result<LocalPath, Error> {
         let local = name::local_path(path)?;
         if !local.names.is_empty() {
             self.take_file()?;
@@ -63,11 +63,12 @@ pub(crate) struct Folder {
     report: Report,
     current: Option<CurrentFile>,
     completed: bool,
-    made: HashMap<PathBuf, Vec<u8>>,
+    made: HashMap<PathBuf, ArchivePath>,
     renamed: BTreeMap<PathBuf, Renamed>,
     converted: BTreeMap<PathBuf, Converted>,
     links: BTreeMap<PathBuf, Link>,
     refused_links: HashSet<PathBuf>,
+    crowded_out: HashSet<ArchivePath>,
     folder_times: HashMap<PathBuf, SystemTime>,
     last_parent: Option<(Vec<OsString>, PathBuf)>,
     closed: bool,
@@ -138,6 +139,7 @@ impl Folder {
             converted: BTreeMap::new(),
             links: BTreeMap::new(),
             refused_links: HashSet::new(),
+            crowded_out: HashSet::new(),
             folder_times: HashMap::new(),
             last_parent: None,
             closed: false,
@@ -146,7 +148,7 @@ impl Folder {
 
     pub(crate) fn begin_file(
         &mut self,
-        path: &[u8],
+        path: &ArchivePath,
         mode: Option<u32>,
         modified: Option<SystemTime>,
         unknown_type: Option<u8>,
@@ -206,7 +208,7 @@ impl Folder {
 
     pub(crate) fn folder(
         &mut self,
-        path: &[u8],
+        path: &ArchivePath,
         mode: Option<u32>,
         modified: Option<SystemTime>,
     ) -> Result<(), Error> {
@@ -220,7 +222,7 @@ impl Folder {
 
     fn find_or_make_folder(
         &mut self,
-        path: &[u8],
+        path: &ArchivePath,
         local: LocalPath,
         mode: Option<u32>,
     ) -> Result<PathBuf, Refusal> {
@@ -244,7 +246,7 @@ impl Folder {
         Ok(folder)
     }
 
-    pub(crate) fn symbolic_link(&mut self, path: &[u8], target: &[u8]) -> Result<(), Error> {
+    pub(crate) fn symbolic_link(&mut self, path: &ArchivePath, target: &[u8]) -> Result<(), Error> {
         let local = self.budget.check_and_count(path)?;
         let made = self
             .place(path, local)
@@ -252,7 +254,11 @@ impl Folder {
         self.unless_skipped(path, made).map(|_| ())
     }
 
-    pub(crate) fn hard_link(&mut self, path: &[u8], target: &[u8]) -> Result<(), Error> {
+    pub(crate) fn hard_link(
+        &mut self,
+        path: &ArchivePath,
+        target: &ArchivePath,
+    ) -> Result<(), Error> {
         let local = self.budget.check_and_count(path)?;
         let made = self
             .place(path, local)
@@ -284,12 +290,15 @@ impl Folder {
         Ok(())
     }
 
-    fn make_hard_link(&mut self, place: Place, target: &[u8]) -> Result<(), Refusal> {
-        let steps = self.target_steps(&place, target)?;
+    fn make_hard_link(&mut self, place: Place, target: &ArchivePath) -> Result<(), Refusal> {
+        let steps = self.target_steps(&place, &target.text)?;
         let found = self
             .resolve(Path::new(""), steps, Walk::HardLinkTarget)
             .map_err(refused_by_system)?
             .ok_or_else(|| self.refuse_leading_outside(&place))?;
+        if (target.normalized()).is_some_and(|target| self.crowded_out.contains(&target)) {
+            return Err(Refusal::Skip(SkipReason::LinkTargetMissing));
+        }
         if let Some(link) = self.links.get(&found) {
             let target = link.target.clone();
             return self.make_symbolic_link(place, &target);
@@ -306,9 +315,13 @@ impl Folder {
         Ok(self.settle(&written, place)?)
     }
 
-    pub(crate) fn skip_entry(&mut self, path: &[u8], reason: SkipReason) -> Result<(), Error> {
+    pub(crate) fn skip_entry(
+        &mut self,
+        path: &ArchivePath,
+        reason: SkipReason,
+    ) -> Result<(), Error> {
         self.budget.check_and_count(path)?;
-        self.skip(EntryName::new(path), reason);
+        self.skip(path.entry_name(), reason);
         Ok(())
     }
 
@@ -369,27 +382,27 @@ impl Folder {
 
     fn unless_skipped<T>(
         &mut self,
-        path: &[u8],
+        path: &ArchivePath,
         outcome: Result<T, Refusal>,
     ) -> Result<Option<T>, Error> {
         match outcome {
             Ok(value) => Ok(Some(value)),
             Err(Refusal::Skip(reason)) => {
-                self.skip(EntryName::new(path), reason);
+                self.skip(path.entry_name(), reason);
                 Ok(None)
             }
             Err(Refusal::Fail(error)) => Err(error),
         }
     }
 
-    fn place(&mut self, path: &[u8], local: LocalPath) -> Result<Place, Refusal> {
+    fn place(&mut self, path: &ArchivePath, local: LocalPath) -> Result<Place, Refusal> {
         let (at, found) = self.locate(path, &local)?;
         self.claim(path, local, at, found)
     }
 
     fn locate(
         &mut self,
-        path: &[u8],
+        path: &ArchivePath,
         local: &LocalPath,
     ) -> Result<(PathBuf, Option<Metadata>), Refusal> {
         let (last, parent) = local.names.split_last().ok_or(NAME_TAKEN)?;
@@ -399,20 +412,24 @@ impl Folder {
     }
 
     fn claim(
-        &self,
-        name: &[u8],
+        &mut self,
+        name: &ArchivePath,
         local: LocalPath,
         path: PathBuf,
         found: Option<Metadata>,
     ) -> Result<Place, Refusal> {
         if let Some(found) = &found {
-            let is_same = self.made.get(&path) == Some(&local.stored);
-            if !is_same || (found.is_dir() && !self.is_empty(&path)?) {
+            let is_same = self.made.get(&path) == Some(&local.path);
+            if !is_same {
+                self.crowded_out.insert(local.path);
+                return Err(NAME_TAKEN);
+            }
+            if found.is_dir() && !self.is_empty(&path)? {
                 return Err(NAME_TAKEN);
             }
         }
         Ok(Place {
-            name: EntryName::new(name),
+            name: name.entry_name(),
             local,
             path,
             is_taken: found.is_some(),
@@ -464,7 +481,7 @@ impl Folder {
             };
             self.renamed.insert(path.clone(), renamed);
         }
-        self.made.insert(path, local.stored);
+        self.made.insert(path, local.path);
     }
 
     fn remove_made(&mut self, path: &Path) -> Result<(), Error> {
@@ -486,7 +503,7 @@ impl Folder {
         Refusal::Skip(SkipReason::LinkOutside)
     }
 
-    fn parent(&mut self, path: &[u8], names: &[OsString]) -> Result<Option<PathBuf>, Error> {
+    fn parent(&mut self, path: &ArchivePath, names: &[OsString]) -> Result<Option<PathBuf>, Error> {
         if let Some((last, path)) = &self.last_parent {
             if last == names {
                 return Ok(Some(path.clone()));
@@ -496,7 +513,7 @@ impl Folder {
         let parent = self
             .resolve(Path::new(""), steps, Walk::Entry)?
             .ok_or_else(|| Error::UnsafePath {
-                name: EntryName::new(path),
+                name: path.entry_name(),
             })?;
         if !self.metadata(&parent)?.is_some_and(|found| found.is_dir()) {
             let mut folder = PathBuf::new();

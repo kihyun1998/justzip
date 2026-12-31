@@ -10,10 +10,10 @@ use extra::LittleEndian;
 use crate::crc32::Crc32;
 use crate::deflate::{Deflate, Deflate64, Format, Inflate};
 use crate::encoding::NameReader;
-use crate::name::{MAX_PATH, check_length};
+use crate::name::{ArchivePath, MAX_PATH, check_length};
 use crate::options::Progress;
 use crate::stream::{ByteStream, Source};
-use crate::time::ms_dos_time_as_utc;
+use crate::time::LocalTimes;
 use crate::{Error, SkipReason};
 
 const LOCAL_HEADER: &[u8] = b"PK\x03\x04";
@@ -24,6 +24,7 @@ const STRONGLY_ENCRYPTED: u16 = 1 << 6;
 
 const AES: u16 = 99;
 
+const MS_DOS: u8 = 0;
 const UNIX: u8 = 3;
 const DARWIN: u8 = 19;
 const MS_DOS_FOLDER: u32 = 0x10;
@@ -35,7 +36,7 @@ pub(crate) struct Zip<'a, R> {
 }
 
 pub(crate) struct Entry {
-    pub(crate) path: Vec<u8>,
+    pub(crate) path: ArchivePath,
     pub(crate) kind: Kind,
     pub(crate) mode: Option<u32>,
     pub(crate) modified: Option<SystemTime>,
@@ -72,12 +73,13 @@ impl<'a, R: Read + Seek> Zip<'a, R> {
     pub(crate) fn entries(
         &mut self,
         names: &mut NameReader<'_>,
+        times: &mut LocalTimes<'_>,
         mut check: impl FnMut(&Entry) -> Result<(), Error>,
     ) -> Result<Vec<Entry>, Error> {
         let length = self.source.length();
         let mut entries = Vec::new();
         directory::read(&mut self.source, |record| {
-            let entry = Entry::new(&record, names)?;
+            let entry = Entry::new(&record, names, times)?;
             if entry.has_content() && !entry.fits(length) {
                 return Err(Error::damaged("the content of an entry is cut short"));
             }
@@ -143,19 +145,22 @@ fn ready<F: Format>(inflate: &mut Option<Inflate<F>>) -> &mut Inflate<F> {
 }
 
 impl Entry {
-    fn new(record: &Record<'_>, names: &mut NameReader<'_>) -> Result<Self, Error> {
+    fn new(
+        record: &Record<'_>,
+        names: &mut NameReader<'_>,
+        times: &mut LocalTimes<'_>,
+    ) -> Result<Self, Error> {
         check_length(record.name)?;
-        let path = (record.extra.unicode_path(record.name))
-            .unwrap_or_else(|| names.zip_name(record.name.to_vec()));
+        let unicode_path = record.extra.unicode_path(record.name);
+        let path = names.zip_path(record.name, unicode_path, record.host == MS_DOS);
         let unix_mode = matches!(record.host, UNIX | DARWIN)
             .then_some(record.attributes >> 16)
             .filter(|&mode| mode != 0);
-        let kind = kind_of(record, unix_mode);
+        let kind = kind_of(record, &path.text, unix_mode);
         if kind == Kind::Folder && !record.size.matches(0) {
             return Err(Error::damaged("a folder has content"));
         }
-        let modified =
-            (record.extra.modified()).or_else(|| ms_dos_time_as_utc(record.date, record.time));
+        let modified = (record.extra.modified()).or_else(|| times.ms_dos(record.date, record.time));
         Ok(Self {
             path,
             kind,
@@ -183,8 +188,8 @@ impl Entry {
     }
 }
 
-fn kind_of(record: &Record<'_>, unix_mode: Option<u32>) -> Kind {
-    if record.name.ends_with(b"/") {
+fn kind_of(record: &Record<'_>, path: &[u8], unix_mode: Option<u32>) -> Kind {
+    if record.name.ends_with(b"/") || path.ends_with(b"/") {
         return Kind::Folder;
     }
     match unix_mode.unwrap_or(0) & 0o170_000 {

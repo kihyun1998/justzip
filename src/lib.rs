@@ -57,4 +57,5 @@ mod zip;
 pub use error::{Error, Limit};
 pub use options::{Limits, Options};
 pub use report::{Converted, EntryName, RenameReason, Renamed, Report, SkipReason, Skipped};
+pub use time::LocalTime;
 pub use unpack::{GzContent, GzInfo, inspect_gz, unpack_gz, unpack_tar, unpack_tar_gz, unpack_zip};

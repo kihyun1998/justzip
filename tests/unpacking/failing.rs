@@ -7,13 +7,10 @@ use std::path::Path;
 
 use justzip::{Error, Options, unpack_gz, unpack_tar, unpack_tar_gz};
 
-use crate::common::{Entry, Tar, TempDir, at, bytes, fixture, list, modified, options, try_unpack};
-
-pub fn content(size: usize) -> String {
-    (0..size)
-        .map(|i| char::from(b'a' + (i % 26) as u8))
-        .collect()
-}
+use crate::common::{
+    Entry, Tar, TempDir, at, bytes, content, fixture, list, modified, options, stop_after,
+    try_unpack,
+};
 
 #[test]
 fn progress_counts_the_bytes_read_from_the_archive() {
@@ -103,17 +100,6 @@ fn a_read_that_was_interrupted_is_tried_again() {
     let temp = TempDir::new();
     let archive = InterruptedAtFirst(fixture("notes.gz"), false);
     unpack_gz(archive, temp.join("out"), options()).unwrap();
-}
-
-pub fn stop_after(calls: u32) -> impl FnMut(u64) -> ControlFlow<()> {
-    let mut left = calls;
-    move |_| {
-        if left == 0 {
-            return ControlFlow::Break(());
-        }
-        left -= 1;
-        ControlFlow::Continue(())
-    }
 }
 
 #[test]

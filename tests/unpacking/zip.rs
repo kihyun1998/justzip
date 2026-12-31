@@ -2,17 +2,15 @@ use std::fs;
 use std::io::{Cursor, Seek, SeekFrom};
 use std::ops::ControlFlow;
 use std::path::Path;
+use std::time::Duration;
 
-use justzip::{Error, Limit, RenameReason, Report, SkipReason, unpack_zip};
+use justzip::{Error, Limit, LocalTime, RenameReason, Report, SkipReason, unpack_zip};
 
 use crate::common::{
-    DOS, TempDir, UNIX, Zip, ZipEntry, at, bytes, crc32, extra, fixture, list, modified, options,
-    skipped, try_unpack_zip,
+    DOS, KOREAN, PATHS_THAT_LEAVE, TREE_TIME, TempDir, UNIX, Zip, ZipEntry, at, big, bytes,
+    check_permissions, check_tree, content, cp949, crc32, extra, fixture, ignores_case, limited,
+    list, modified, options, renamed, skipped, stop_after, try_unpack_zip,
 };
-use crate::failing::{content, stop_after};
-use crate::formats::{TREE_TIME, big, check_permissions, check_tree};
-use crate::names::{KOREAN, cp949, ignores_case, renamed};
-use crate::safety::{PATHS_THAT_LEAVE, limited};
 
 const SYMBOLIC_LINK: u32 = 0o120_777 << 16;
 
@@ -93,6 +91,27 @@ fn a_zip_made_by_the_tar_of_windows_unpacks_to_the_originals() {
         Path::new("hello.txt")
     );
     assert_eq!(modified(&dest.join("tree/run.sh")), at(TREE_TIME));
+}
+
+#[test]
+fn a_zip_made_by_windows_powershell_unpacks_to_the_originals() {
+    let temp = TempDir::new();
+    let dest = temp.join("out");
+    let report = unpack_zip(fixture("powershell-5.1.zip"), &dest, options()).unwrap();
+    assert!(report.skipped().is_empty() && report.renamed().is_empty());
+    assert_eq!(
+        list(&dest),
+        [
+            "top/",
+            "top/empty/",
+            "top/folder/",
+            "top/folder/한글.txt",
+            "top/hello.txt"
+        ]
+    );
+    assert_eq!(fs::read(dest.join("top/hello.txt")).unwrap(), b"hello\n");
+    let korean = fs::read(dest.join("top/folder/한글.txt")).unwrap();
+    assert_eq!(korean, b"korean\n");
 }
 
 fn check_files(dest: &Path, korean: &str) {
@@ -261,6 +280,103 @@ fn a_decoded_name_that_leaves_the_destination_is_found_before_anything_is_writte
     assert!(temp.list().is_empty());
 }
 
+#[test]
+fn a_path_with_backslashes_made_on_windows_cannot_leave_the_destination() {
+    for (path, read_as) in [
+        ("..\\evil", "../evil"),
+        ("a\\..\\..\\evil", "a/../../evil"),
+        ("\\evil", "/evil"),
+        ("C:\\evil", "C:/evil"),
+        ("..\\", "../"),
+    ] {
+        let zip = Zip::new().file("good", "good").file(path, "");
+        let error = refused(&zip.finish());
+        let Error::UnsafePath { name, .. } = error else {
+            panic!("{path}: {error:?}");
+        };
+        assert_eq!(name.to_string(), read_as);
+    }
+}
+
+#[test]
+fn a_backslash_separates_folders_only_where_windows_wrote_it_for_that() {
+    let field = unicode_path(1, b"_", "폴더\\file".as_bytes());
+    let entry = |host, path, extra| ZipEntry {
+        host,
+        path,
+        extra,
+        ..ZipEntry::default()
+    };
+    let changed = |name: &str| match cfg!(windows) {
+        true => name.replace('\\', "_"),
+        false => name.to_string(),
+    };
+    for (case, entry, expected) in [
+        (
+            "MS-DOS",
+            entry(DOS, b"a\\b", b""),
+            vec!["a/".into(), "a/b".into()],
+        ),
+        ("a folder", entry(DOS, b"a\\", b""), vec!["a/".into()]),
+        (
+            "from the field",
+            entry(DOS, b"_", &field),
+            vec!["폴더/".into(), "폴더/file".into()],
+        ),
+        ("Unix", entry(UNIX, b"a\\b", b""), vec![changed("a\\b")]),
+        (
+            "with a slash",
+            entry(DOS, b"a/b\\c", b""),
+            vec!["a/".into(), changed("a/b\\c")],
+        ),
+    ] {
+        let temp = TempDir::new();
+        unpack(Zip::new().entry(entry), &temp.join("out"));
+        assert_eq!(list(&temp.join("out")), expected, "{case}");
+    }
+}
+
+#[test]
+fn a_folder_stays_one_where_the_decoder_drops_its_slash() {
+    let temp = TempDir::new();
+    let zip = Zip::new().entry(ZipEntry {
+        path: b"\xff/",
+        ..ZipEntry::default()
+    });
+    let options = options().decode_names(|_| Some("folder".into()));
+    try_unpack_zip(&zip.finish(), &temp.join("out"), options).unwrap();
+    assert_eq!(list(&temp.join("out")), ["folder/"]);
+}
+
+#[test]
+fn half_a_character_is_not_taken_for_a_backslash() {
+    let so = b"\x83\x5c";
+    let zip = |path: &[u8]| {
+        let entry = ZipEntry {
+            path,
+            content: b"x",
+            ..ZipEntry::default()
+        };
+        Zip::new().entry(entry).finish()
+    };
+    let shift_jis = |name: &[u8]| {
+        let rest = name.strip_prefix(so)?;
+        Some(format!("ソ{}", std::str::from_utf8(rest).ok()?))
+    };
+    let temp = TempDir::new();
+    for (name, path, expected) in [
+        ("a", &b"\x83\x5c"[..], vec!["ソ"]),
+        ("b", b"\x83\x5c\\x", vec!["ソ/", "ソ/x"]),
+    ] {
+        let options = options().decode_names(shift_jis);
+        try_unpack_zip(&zip(path), &temp.join(name), options).unwrap();
+        assert_eq!(list(&temp.join(name)), expected);
+    }
+    try_unpack_zip(&zip(so), &temp.join("none"), options()).unwrap();
+    let name = if cfg!(windows) { "â_" } else { "â\\" };
+    assert_eq!(list(&temp.join("none")), [name]);
+}
+
 fn skipping(zip: &[u8]) -> (Vec<(String, SkipReason)>, Vec<String>) {
     let temp = TempDir::new();
     let options = options().skip_unreadable_entries(true);
@@ -366,6 +482,51 @@ fn of_two_zip_entries_with_one_name_the_later_remains() {
     assert_eq!(fs::read(dest.join("file")).unwrap(), b"new");
     assert_eq!(fs::read(dest.join("link")).unwrap(), b"no link");
     assert_eq!(list(&dest), ["file", "link"]);
+}
+
+#[test]
+fn of_two_zip_names_that_are_read_as_one_the_first_is_kept() {
+    let entry = |path, content, extra| ZipEntry {
+        path,
+        content,
+        extra,
+        ..ZipEntry::default()
+    };
+    let temp = TempDir::new();
+    let ignores_case = ignores_case(&temp);
+    let field = |name| unicode_path(1, b"_", name);
+    let (upper, lower) = (field(b"A"), field(b"a"));
+    for (case, zip, expected, count) in [
+        (
+            "by the decoder",
+            Zip::new()
+                .entry(entry(b"\xfe", b"first", b""))
+                .entry(entry(b"\xff", b"second", b"")),
+            "decoded",
+            1,
+        ),
+        (
+            "by their backslashes",
+            Zip::new().file("a/b", "first").file("a\\b", "second"),
+            "a/b",
+            1,
+        ),
+        (
+            "by the file system",
+            Zip::new()
+                .entry(entry(b"_", b"first", &upper))
+                .entry(entry(b"_", b"second", &lower)),
+            "A",
+            usize::from(ignores_case),
+        ),
+    ] {
+        let dest = temp.join(case);
+        let options = options().decode_names(|_| Some("decoded".into()));
+        let report = try_unpack_zip(&zip.finish(), &dest, options).unwrap();
+        assert_eq!(report.skipped().len(), count, "{case}");
+        assert!((report.skipped().iter()).all(|entry| entry.reason() == SkipReason::NameTaken));
+        assert_eq!(fs::read(dest.join(expected)).unwrap(), b"first", "{case}");
+    }
 }
 
 #[test]
@@ -717,8 +878,76 @@ fn an_ntfs_time_keeps_its_fraction() {
 }
 
 #[test]
+fn the_app_tells_which_moment_a_time_without_a_zone_is() {
+    let korea = |time: LocalTime| time.as_utc().checked_sub(Duration::from_secs(9 * 3_600));
+    let temp = TempDir::new();
+    for (sample, files) in [
+        ("explorer-cp949.zip", ["files/hello.txt", "files/big.bin"]),
+        (
+            "powershell-5.1.zip",
+            ["top/hello.txt", "top/folder/한글.txt"],
+        ),
+    ] {
+        let dest = temp.join(sample);
+        unpack_zip(fixture(sample), &dest, options().read_local_times(korea)).unwrap();
+        for file in files {
+            assert_eq!(modified(&dest.join(file)), at(TREE_TIME), "{file}");
+        }
+    }
+}
+
+#[test]
+fn the_app_is_asked_for_each_time_that_names_no_zone() {
+    let extended = extra(
+        0x5455,
+        &[&[1], &1_100_000_000i32.to_le_bytes()[..]].concat(),
+    );
+    let entry = |path, month: u16, extra| ZipEntry {
+        path,
+        time: 23 << 11 | 59 << 5 | 29,
+        date: 40 << 9 | month << 5 | 29,
+        extra,
+        ..ZipEntry::default()
+    };
+    let zip = Zip::new()
+        .entry(entry(b"winter", 2, b""))
+        .entry(entry(b"summer/", 7, b""))
+        .entry(entry(b"unknown", 12, b""))
+        .entry(entry(b"with a zone", 2, &extended))
+        .entry(entry(b"no such month", 13, b""));
+    let mut seen = Vec::new();
+    let read = |time: LocalTime| {
+        seen.push((
+            (time.year(), time.month(), time.day()),
+            (time.hour(), time.minute(), time.second()),
+        ));
+        match time.month() {
+            2 => Some(time.as_utc() - Duration::from_secs(3_600)),
+            7 => Some(time.as_utc() - Duration::from_secs(7_200)),
+            _ => None,
+        }
+    };
+    let temp = TempDir::new();
+    let dest = temp.join("out");
+    try_unpack_zip(&zip.finish(), &dest, options().read_local_times(read)).unwrap();
+    let clock = (23, 59, 58);
+    assert_eq!(
+        seen,
+        [2, 7, 12].map(|month| ((2020, month, 29), clock)).to_vec()
+    );
+    for (path, expected) in [
+        ("winter", 1_583_020_798 - 3_600),
+        ("summer", 1_596_067_198 - 7_200),
+        ("unknown", 1_609_286_398),
+        ("with a zone", 1_100_000_000),
+    ] {
+        assert_eq!(modified(&dest.join(path)), at(expected), "{path}");
+    }
+}
+
+#[test]
 fn an_ms_dos_time_that_does_not_exist_is_left_out() {
-    let minute = std::time::Duration::from_secs(60);
+    let minute = Duration::from_secs(60);
     let now = std::time::SystemTime::now();
     let about_now = now - minute..now + minute;
     for (time, date) in [
@@ -822,9 +1051,20 @@ fn a_zip64_field_holds_only_the_numbers_that_do_not_fit_the_header() {
         .entry(ZipEntry {
             stored_size: Some(u32::MAX),
             ..entry(b"stored", &five)
+        })
+        .entry(ZipEntry {
+            content: b"\xcb\x48\xcd\xc9\xc9\x07\0",
+            method: 8,
+            checksum: Some(crc32(b"hello")),
+            stored_size: Some(u32::MAX),
+            size: Some(u32::MAX),
+            ..entry(b"both", &zip64_sizes(&[5, 7]))
         });
     unpack(zip, &temp.join("out"));
-    assert_eq!(list(&temp.join("out")), ["offset", "size", "stored"]);
+    assert_eq!(
+        list(&temp.join("out")),
+        ["both", "offset", "size", "stored"]
+    );
 }
 
 #[test]

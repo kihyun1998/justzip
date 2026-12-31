@@ -3,18 +3,10 @@ use std::path::Path;
 
 use justzip::{Error, Options, RenameReason, SkipReason, unpack_tar, unpack_tar_gz};
 
-use crate::common::{Entry, Tar, TempDir, at, fixture, list, modified, options, skipped, unpack};
-use crate::formats::check_tree;
-
-pub fn renamed(report: &justzip::Report) -> Vec<(String, String, RenameReason)> {
-    let renamed = report.renamed().iter();
-    renamed
-        .map(|entry| {
-            let path = entry.path().to_str().unwrap().replace('\\', "/");
-            (entry.name().to_string(), path, entry.reason())
-        })
-        .collect()
-}
+use crate::common::{
+    Entry, KOREAN, Tar, TempDir, at, check_tree, cp949, fixture, ignores_case, list, modified,
+    options, renamed, skipped, unpack,
+};
 
 #[test]
 fn names_windows_cannot_store_are_changed_there_and_kept_elsewhere() {
@@ -124,14 +116,6 @@ fn a_name_that_is_not_utf_8_is_kept_where_the_system_can_store_it() {
             assert_eq!(fs::read(path).unwrap(), b"korean\n");
         }
     }
-}
-
-pub const KOREAN: &[u8] = b"\xc7\xd1\xb1\xdb";
-
-pub fn cp949(name: &[u8]) -> Option<String> {
-    let at = name.windows(4).position(|bytes| bytes == KOREAN)?;
-    let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).unwrap();
-    Some(text(&name[..at]) + "한글" + &text(&name[at + 4..]))
 }
 
 #[test]
@@ -251,6 +235,105 @@ fn of_two_entries_with_one_name_the_later_remains() {
     );
 }
 
+fn lossy(name: &[u8]) -> Option<String> {
+    Some(String::from_utf8_lossy(name).into_owned())
+}
+
+#[test]
+fn of_two_names_the_decoder_makes_one_the_first_is_kept() {
+    let temp = TempDir::new();
+    let dest = temp.join("out");
+    let file = |path, content| Entry {
+        path,
+        content,
+        ..Entry::default()
+    };
+    let other = |kind, path, target| Entry {
+        kind,
+        path,
+        target,
+        ..Entry::default()
+    };
+    let tar = Tar::new()
+        .entry(file(b"\xfe", b"first"))
+        .entry(file(b"\xff", b"second"))
+        .entry(file("\u{fffd}".as_bytes(), b"third"))
+        .entry(other(b'1', b"\xfd", b"\xfe"))
+        .entry(other(b'2', b"\xfc", b"\xfe"))
+        .entry(file(b"./\xfe", b"the later of one name"))
+        .entry(other(b'5', b"folder\xfe/", b""))
+        .entry(other(b'5', b"folder\xff/", b""))
+        .entry(file(b"folder\xff/file", b"x"))
+        .finish();
+    let report = unpack_tar(&tar[..], &dest, options().decode_names(lossy)).unwrap();
+    let taken = ("\u{fffd}".to_string(), SkipReason::NameTaken);
+    assert_eq!(skipped(&report), vec![taken; 4]);
+    let kept = fs::read_to_string(dest.join("\u{fffd}")).unwrap();
+    assert_eq!(kept, "the later of one name");
+    let folder = "folder\u{fffd}/";
+    let expected = [folder.into(), format!("{folder}file"), "\u{fffd}".into()];
+    assert_eq!(list(&dest), expected);
+}
+
+#[test]
+fn a_hard_link_never_gets_the_content_of_the_file_that_was_kept_instead() {
+    let temp = TempDir::new();
+    let dest = temp.join("out");
+    let ignores_case = ignores_case(&temp);
+    let entry = |kind, path, target, content| Entry {
+        kind,
+        path,
+        target,
+        content,
+        ..Entry::default()
+    };
+    let tar = Tar::new()
+        .entry(entry(b'0', b"\xfe", b"", b"first"))
+        .entry(entry(b'0', b"\xff", b"", b"second"))
+        .entry(entry(b'1', b"to the first", b"\xfe", b""))
+        .entry(entry(b'1', b"to the second", b"./\xff", b""))
+        .entry(entry(b'1', b"by its text", "\u{fffd}".as_bytes(), b""))
+        .file("A", "upper")
+        .file("a", "lower")
+        .hard_link("to a", "a")
+        .finish();
+    let report = unpack_tar(&tar[..], &dest, options().decode_names(lossy)).unwrap();
+    let (taken, missing) = (SkipReason::NameTaken, SkipReason::LinkTargetMissing);
+    let mut expected = vec![
+        ("\u{fffd}".to_string(), taken),
+        ("to the second".into(), missing),
+    ];
+    if ignores_case {
+        expected.extend([("a".into(), taken), ("to a".into(), missing)]);
+    } else {
+        assert_eq!(fs::read(dest.join("to a")).unwrap(), b"lower");
+    }
+    assert_eq!(skipped(&report), expected);
+    for link in ["to the first", "by its text"] {
+        assert_eq!(fs::read(dest.join(link)).unwrap(), b"first", "{link}");
+    }
+}
+
+#[test]
+fn a_stored_path_no_system_can_store_is_refused_however_short_it_decodes() {
+    let temp = TempDir::new();
+    let long = "\u{e9}".repeat(4_097);
+    let latin_1 = long.chars().map(|char| char as u8).collect::<Vec<_>>();
+    let entry = Entry {
+        kind: b'L',
+        path: b"long",
+        content: &latin_1,
+        ..Entry::default()
+    };
+    let tar = Tar::new().entry(entry).file("", "").finish();
+    let options = options().decode_names(|_| Some("short".into()));
+    let result = unpack_tar(&tar[..], temp.join("out"), options);
+    assert!(
+        matches!(result, Err(Error::Unsupported { .. })),
+        "{result:?}"
+    );
+}
+
 #[test]
 fn an_entry_that_is_skipped_does_not_take_the_place_of_an_earlier_one() {
     let temp = TempDir::new();
@@ -292,13 +375,6 @@ fn an_entry_that_replaces_a_folder_keeps_its_own_time() {
     };
     unpack(Tar::new().folder("entry").entry(entry), &dest);
     assert_eq!(modified(&dest.join("entry")), at(1_200_000_000));
-}
-
-pub fn ignores_case(temp: &TempDir) -> bool {
-    fs::write(temp.join("probe"), "").unwrap();
-    let ignores = temp.join("PROBE").exists();
-    fs::remove_file(temp.join("probe")).unwrap();
-    ignores
 }
 
 #[test]

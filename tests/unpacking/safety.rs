@@ -1,28 +1,11 @@
 use std::fs;
 
-use justzip::{Error, Limit, Limits, Options, SkipReason, unpack_gz, unpack_tar, unpack_tar_gz};
+use justzip::{Error, Limit, SkipReason, unpack_gz, unpack_tar, unpack_tar_gz};
 
-use crate::common::{Entry, Tar, TempDir, fixture, list, options, skipped, try_unpack, unpack};
-
-pub const PATHS_THAT_LEAVE: &[&str] = &[
-    "../evil",
-    "..",
-    "a/../../evil",
-    "a/b/../../../evil",
-    "/evil",
-    "//server/share/evil",
-    "C:/evil",
-    "c:\\evil",
-    "\\\\server\\share\\evil",
-    #[cfg(windows)]
-    "\\evil",
-    #[cfg(windows)]
-    "..\\evil",
-    #[cfg(windows)]
-    "a/..\\../evil",
-    #[cfg(windows)]
-    ".\\..\\evil",
-];
+use crate::common::{
+    Entry, PATHS_THAT_LEAVE, Tar, TempDir, fixture, limited, list, options, skipped, try_unpack,
+    unpack,
+};
 
 #[test]
 fn a_path_that_leaves_the_destination_fails_the_run() {
@@ -511,13 +494,6 @@ fn a_destination_that_exists_is_left_as_it_is() {
     assert_eq!(temp.list(), ["file", "folder/", "folder/hello.txt"]);
     assert_eq!(fs::read(temp.join("folder/hello.txt")).unwrap(), b"mine");
     assert_eq!(fs::read(temp.join("file")).unwrap(), b"mine");
-}
-
-pub fn limited(max_bytes: u64, max_files: u64) -> Options<'static> {
-    Options::new(Limits {
-        max_bytes,
-        max_files,
-    })
 }
 
 #[test]

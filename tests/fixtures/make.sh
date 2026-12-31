@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Makes the sample archives beside this script, with tools other than justzip:
 # GNU tar, gzip, Info-ZIP and Python on Linux, and through WSL the bsdtar that
-# Windows ships, 7-Zip and Windows Explorer. Explorer names files in the code
-# page of the system, which has to be CP949.
+# Windows ships, 7-Zip, Windows Explorer and Windows PowerShell 5.1. Explorer
+# names files in the code page of the system, which has to be CP949, and the
+# times of Explorer and PowerShell are those of Korea.
 # Usage: make.sh <work folder on a Linux disk> <bsdtar.exe> <7z.exe> <powershell.exe>
 set -euo pipefail
 
@@ -142,6 +143,10 @@ mkdir "$shared/zip/files"
 cp tree/hello.txt tree/big.bin far.bin "$shared/zip/files/"
 cp tree/한글.txt "$shared/zip/files/"
 touch -d '2001-02-03T04:05:06.123456700Z' "$shared"/zip/files/* "$shared/zip/files"
+mkdir -p "$shared/zip/top/folder" "$shared/zip/top/empty"
+printf 'hello\n' >"$shared/zip/top/hello.txt"
+printf 'korean\n' >"$shared/zip/top/folder/한글.txt"
+find "$shared/zip/top" -exec touch -d '2001-02-03T04:05:06Z' {} +
 for name in plain zipcrypto aes; do
     printf '%s\n' "$name" >"$shared/zip/$name.txt"
 done
@@ -171,7 +176,9 @@ EOF
     "$sevenzip" a -tzip -mm=LZMA lzma.zip files/hello.txt files/big.bin >/dev/null
     "$powershell" -NoProfile -ExecutionPolicy Bypass -File explorer.ps1 \
         -Source "$(wslpath -w files)" -Zip "$(wslpath -w .)\\explorer-cp949.zip"
+    "$powershell" -NoProfile -Command \
+        "\$ProgressPreference = 'SilentlyContinue'; Compress-Archive top powershell-5.1.zip"
 )
-mv "$shared"/zip/{bsdtar,7zip-deflate64,explorer-cp949}.zip "$out/"
+mv "$shared"/zip/{bsdtar,7zip-deflate64,explorer-cp949,powershell-5.1}.zip "$out/"
 mv "$shared/zip/encrypted.zip" "$out/7zip-encrypted.zip"
 mv "$shared/zip/lzma.zip" "$out/7zip-lzma.zip"
