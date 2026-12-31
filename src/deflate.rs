@@ -761,13 +761,7 @@ fn copy_match(buffer: &mut [u8], at: usize, distance: usize, length: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn hex(text: &str) -> Vec<u8> {
-        (0..text.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
-            .collect()
-    }
+    use crate::hex::hex;
 
     type Outcome = Result<Option<(Vec<u8>, usize)>, Error>;
 

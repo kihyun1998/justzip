@@ -4,11 +4,11 @@ use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::ops::{ControlFlow, Range};
 use std::path::Path;
 
-use justzip::{Error, Options, Report, SkipReason, unpack_zip};
+use justzip::{Error, Limit, Options, Report, SkipReason, unpack_zip};
 
 use crate::common::{
-    TempDir, UNIX, Zip, ZipEntry, aes_extra, bytes, encrypted_entries, fixture, list, options,
-    skipped, stop_after, try_unpack_zip, unsupported_entries,
+    TempDir, UNIX, Zip, ZipEntry, aes_extra, bytes, encrypted_entries, fixture, limited, list,
+    options, skipped, stop_after, try_unpack_zip, unsupported_entries,
 };
 
 fn text() -> String {
@@ -160,30 +160,25 @@ fn entries_the_password_does_not_fit_are_told_from_those_it_fits() {
 }
 
 #[test]
-fn a_wrong_password_zipcrypto_lets_through_leaves_no_file() {
+fn a_typing_mistake_zipcrypto_lets_through_is_still_a_wrong_password() {
     let zip = bytes("7zip-zipcrypto.zip");
-    let let_through = (0..100_000).find_map(|number| {
-        let temp = TempDir::new();
-        let options = options()
-            .password(format!("wrong {number}"))
-            .keep_completed_files(true)
-            .skip_unreadable_entries(true);
-        match try_unpack_zip(&zip, &temp.join("out"), options) {
-            Err(Error::WrongPasswordOrDamaged { name, .. }) => {
-                let left = temp.list();
-                assert!(!left.contains(&format!("out/{name}")), "{left:?}");
-                Some(name.to_string())
-            }
-            Err(Error::WrongPassword { .. }) => None,
-            Err(other) => panic!("{other:?}"),
-            Ok(report) => {
-                assert_eq!(temp.list(), ["out/", "out/secret/", "out/secret/empty.txt"]);
-                assert_eq!(report.skipped().len(), 2);
-                None
-            }
+    let empty = "secret/empty.txt";
+    let (mut empty_passed, mut other_passed) = (false, false);
+    for number in 0..100_000 {
+        let options = || options().password(format!("wrong {number}"));
+        let wrong = wrong_entries(refused(&zip, options()));
+        if wrong.len() == 3 {
+            continue;
         }
-    });
-    assert!(let_through.is_some_and(|name| name != "secret/empty.txt"));
+        let with_option = wrong_entries(refused(&zip, options().skip_unreadable_entries(true)));
+        assert!(with_option.iter().filter(|name| *name != empty).count() == 2);
+        empty_passed |= !wrong.iter().any(|name| name == empty);
+        other_passed |= wrong.iter().filter(|name| *name != empty).count() < 2;
+        if empty_passed && other_passed {
+            return;
+        }
+    }
+    panic!("no password passed by chance: {empty_passed} {other_passed}");
 }
 
 struct Sample {
@@ -291,6 +286,82 @@ fn an_entry_whose_content_is_not_right_is_not_accepted() {
         }
         assert!(!temp.join("out").join(entry).exists(), "{case}");
     }
+}
+
+fn with_a_wrong_check_byte(fixture: &str, entry: &str) -> Vec<u8> {
+    let mut sample = Sample::new(fixture, entry);
+    sample.zip[sample.content.start + 11] ^= 1;
+    sample.zip
+}
+
+#[test]
+fn an_entry_that_only_seems_to_fit_is_skipped_where_the_password_failed_another() {
+    let name = "infozip-zipcrypto.zip";
+    let text = Sample::new(name, "secret/text.txt");
+    for place in [
+        text.content.start + 20,
+        text.header + CHECKSUM,
+        text.header + SIZE,
+    ] {
+        let mut zip = with_a_wrong_check_byte(name, "secret/small.txt");
+        zip[place] ^= 1;
+        let temp = TempDir::new();
+        let options = options().password("secret").skip_unreadable_entries(true);
+        let report = try_unpack_zip(&zip, &temp.join("out"), options).unwrap();
+        let wrong = |name: &str| (name.to_string(), SkipReason::WrongPassword);
+        assert_eq!(
+            skipped(&report),
+            [wrong("secret/text.txt"), wrong("secret/small.txt")]
+        );
+        assert_eq!(
+            list(&temp.join("out")),
+            ["secret/", "secret/empty.txt", "secret/link"]
+        );
+    }
+}
+
+#[test]
+fn the_limit_holds_while_content_is_checked_before_writing() {
+    let text = text().len() as u64;
+    let small = 6;
+    for (wrong, size) in [
+        ("secret/small.txt", text),
+        ("secret/empty.txt", small + text),
+    ] {
+        let zip = with_a_wrong_check_byte("7zip-zipcrypto.zip", wrong);
+        let options = |max_bytes| {
+            let options = limited(max_bytes, 10).password("secret");
+            options.skip_unreadable_entries(true)
+        };
+        let error = refused(&zip, options(size - 1));
+        let limit = Limit::Bytes;
+        assert!(matches!(error, Error::LimitReached { limit: found, .. } if found == limit));
+        let temp = TempDir::new();
+        try_unpack_zip(&zip, &temp.join("out"), options(size)).unwrap();
+    }
+}
+
+#[test]
+fn a_file_without_encryption_does_not_make_a_password_fit() {
+    let zip = encrypted(0, &[0; 100], b"").finish();
+    let options = options().password("wrong").skip_unreadable_entries(true);
+    assert_eq!(wrong_entries(refused(&zip, options)), ["locked"]);
+}
+
+#[test]
+fn a_damaged_aes_entry_is_not_taken_for_one_with_another_password() {
+    let name = "7zip-aes.zip";
+    let mut sample = Sample::new(name, "aes256/text.txt");
+    let salt = 8;
+    sample.zip[Sample::new(name, "aes128/small.txt").content.start + salt] ^= 1;
+    sample.zip[sample.content.start + 20] ^= 1;
+    let temp = TempDir::new();
+    let options = options().password("secret").skip_unreadable_entries(true);
+    let error = try_unpack_zip(&sample.zip, &temp.join("out"), options).unwrap_err();
+    assert!(
+        matches!(&error, Error::WrongPasswordOrDamaged { name, .. } if name.to_string() == "aes256/text.txt"),
+        "{error:?}"
+    );
 }
 
 #[test]
@@ -443,8 +514,7 @@ fn a_password_changes_nothing_for_a_zip_without_encryption() {
 
 #[test]
 fn the_app_can_stop_while_the_password_is_checked() {
-    let zip = bytes("7zip-aes.zip");
-    let calls_before_writing = |options: Options<'_>| {
+    let calls_before_writing = |zip: &[u8], options: Options<'_>| {
         let temp = TempDir::new();
         let dest = temp.join("out");
         let calls = Cell::new(0);
@@ -452,17 +522,56 @@ fn the_app_can_stop_while_the_password_is_checked() {
             calls.set(calls.get() + u32::from(!dest.exists()));
             ControlFlow::Continue(())
         });
-        try_unpack_zip(&zip, &dest, options).unwrap();
+        try_unpack_zip(zip, &dest, options).unwrap();
         calls.get()
     };
-    let without = calls_before_writing(options());
-    let with = calls_before_writing(options().password("secret"));
-    assert!(with >= without + 9, "{with} {without}");
+    let name = "7zip-zipcrypto.zip";
+    let content_is_checked = with_a_wrong_check_byte(name, "secret/small.txt");
+    for (zip, checks) in [
+        (bytes("7zip-aes.zip"), 9),
+        (bytes(name), 3),
+        (content_is_checked, 3 + 3),
+    ] {
+        let without = calls_before_writing(&zip, options());
+        let with = calls_before_writing(&zip, options().password("secret"));
+        assert!(with >= without + checks, "{with} {without}");
 
-    for calls in without..with {
-        let options = options().password("secret").on_progress(stop_after(calls));
-        assert!(matches!(refused(&zip, options), Error::Stopped));
+        for calls in without..with {
+            let options = options()
+                .password("secret")
+                .skip_unreadable_entries(true)
+                .on_progress(stop_after(calls));
+            assert!(matches!(refused(&zip, options), Error::Stopped));
+        }
     }
+}
+
+#[test]
+fn what_is_read_to_check_the_password_is_no_progress() {
+    let zip = with_a_wrong_check_byte("7zip-zipcrypto.zip", "secret/small.txt");
+    let zip = [vec![0; 200_000], zip].concat();
+    let progress = |options: Options<'_>| {
+        let temp = TempDir::new();
+        let dest = temp.join("out");
+        let (before_writing, last) = (Cell::new(0), Cell::new(0));
+        let options = options.skip_unreadable_entries(true).on_progress(|read| {
+            assert!(read >= last.replace(read));
+            if !dest.exists() {
+                before_writing.set(read);
+            }
+            ControlFlow::Continue(())
+        });
+        let zip = FewAtOnce {
+            zip: Cursor::new(&zip),
+            most: 100,
+        };
+        unpack_zip(zip, &dest, options).unwrap();
+        (before_writing.get(), last.get())
+    };
+    let (without, _) = progress(options());
+    let (with, last) = progress(options().password("secret"));
+    assert_eq!(with, without);
+    assert!(last >= with + 500, "{last} {with}");
 }
 
 #[test]

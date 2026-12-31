@@ -106,10 +106,7 @@ fn rounds(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn hex(bytes: &[u8]) -> String {
-        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-    }
+    use crate::hex::hex;
 
     #[test]
     fn matches_the_vectors_of_rfc_3174() {
@@ -131,7 +128,7 @@ mod tests {
             for _ in 0..count {
                 sha1.update(text.as_bytes());
             }
-            assert_eq!(hex(&sha1.finish()), expected, "{count} times {text}");
+            assert_eq!(sha1.finish()[..], hex(expected), "{count} times {text}");
         }
     }
 }

@@ -93,9 +93,16 @@ impl<'a> Options<'a> {
     /// ZipCrypto, and for one in 65,536 with AES. The content of the entry then
     /// turns out not to be valid, and the whole run fails with
     /// [`Error::WrongPasswordOrDamaged`](crate::Error::WrongPasswordOrDamaged).
-    /// This is likely where
-    /// [`skip_unreadable_entries`](Self::skip_unreadable_entries) is set and
-    /// hundreds of ZipCrypto entries have another password.
+    ///
+    /// With [`skip_unreadable_entries`](Self::skip_unreadable_entries), and
+    /// where the password does not fit some entry, the ZipCrypto entries it
+    /// seems to fit are first unpacked without writing them. One whose content
+    /// is not valid is skipped like the others, even if it is in fact damaged.
+    /// An empty one shows nothing about the password, so where only such entries
+    /// are left, the run fails with
+    /// [`Error::WrongPassword`](crate::Error::WrongPassword). All that is
+    /// unpacked for this check may not exceed [`Limits::max_bytes`] either. It is
+    /// counted apart from what is written.
     ///
     /// ```no_run
     /// use std::fs::File;
@@ -174,10 +181,11 @@ impl<'a> Options<'a> {
 
     /// Calls `progress` again and again while unpacking, with the number of
     /// bytes of the archive read so far. Parts of a zip are read twice, so there
-    /// the number can reach the length of the archive early, and with a
-    /// password it can come close to it before the first file is written.
-    /// Unpacking ends with [`Error::Stopped`](crate::Error::Stopped) once it
-    /// returns [`ControlFlow::Break`].
+    /// the number can reach the length of the archive early. What is read to
+    /// check a [`password`](Self::password) does not count: meanwhile `progress`
+    /// is called with the same number again and again. Unpacking ends with
+    /// [`Error::Stopped`](crate::Error::Stopped) once it returns
+    /// [`ControlFlow::Break`].
     #[must_use]
     pub fn on_progress(mut self, progress: impl FnMut(u64) -> ControlFlow<()> + 'a) -> Self {
         self.progress = Some(Box::new(progress));

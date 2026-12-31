@@ -33,7 +33,7 @@ impl Budget {
         }
     }
 
-    fn take_bytes(&mut self, count: u64) -> Result<(), Error> {
+    pub(crate) fn take_bytes(&mut self, count: u64) -> Result<(), Error> {
         self.bytes = self.bytes.checked_sub(count).ok_or(Error::LimitReached {
             limit: Limit::Bytes,
         })?;

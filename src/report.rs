@@ -104,7 +104,8 @@ pub enum SkipReason {
     NameTaken,
     /// It is encrypted, and there is no password.
     PasswordRequired,
-    /// It is encrypted, and the password does not fit it.
+    /// It is encrypted, and the password does not fit it. With ZipCrypto it can
+    /// also be damaged, see [`Options::password`](crate::Options::password).
     WrongPassword,
     /// It uses a compression method other than stored, DEFLATE and Deflate64.
     UnsupportedMethod,

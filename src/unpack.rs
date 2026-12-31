@@ -193,7 +193,10 @@ pub fn unpack_zip(
     let mut check = ZipCheck::new(options.limits, options.skip_unreadable_entries);
     let mut times = LocalTimes::new(options.read_local_time);
     let mut entries = zip.entries(&mut names, &mut times, |entry| check.entry(entry))?;
-    check_password(&mut zip, &mut entries, options.skip_unreadable_entries)?;
+    zip.uncounted(|zip| {
+        let skip = options.skip_unreadable_entries;
+        check_password(zip, &mut entries, options.limits, skip)
+    })?;
     check.finish()?;
     unpack_into_folder(
         dest.as_ref(),
@@ -260,25 +263,65 @@ impl ZipCheck {
 fn check_password<R: Read + Seek>(
     zip: &mut Zip<'_, R>,
     entries: &mut [zip::Entry],
+    limits: Limits,
     skip_unreadable_entries: bool,
 ) -> Result<(), Error> {
     let mut fits_any = false;
-    let mut wrong = Vec::new();
-    for entry in entries {
+    let mut fits_all = true;
+    for entry in &mut *entries {
         match zip.password_fits(entry)? {
             None => continue,
-            Some(true) => fits_any = true,
+            Some(true) => fits_any |= !entry.is_weakly_checked(),
             Some(false) => {
                 entry.obstacle = Some(SkipReason::WrongPassword);
-                wrong.push(entry.path.entry_name());
+                fits_all = false;
             }
         }
         zip.show_progress()?;
     }
-    if wrong.is_empty() || (skip_unreadable_entries && fits_any) {
+    if fits_all {
         return Ok(());
     }
-    Err(Error::WrongPassword { entries: wrong })
+    if skip_unreadable_entries {
+        fits_any |= check_content(zip, entries, limits)?;
+        if fits_any {
+            return Ok(());
+        }
+    }
+    let wrong = (entries.iter())
+        .filter(|entry| entry.obstacle == Some(SkipReason::WrongPassword))
+        .map(|entry| entry.path.entry_name());
+    Err(Error::WrongPassword {
+        entries: wrong.collect(),
+    })
+}
+
+fn check_content<R: Read + Seek>(
+    zip: &mut Zip<'_, R>,
+    entries: &mut [zip::Entry],
+    limits: Limits,
+) -> Result<bool, Error> {
+    let mut budget = Budget::new(limits);
+    let mut fits_any = false;
+    for entry in entries {
+        if entry.obstacle.is_some() || !entry.is_weakly_checked() {
+            continue;
+        }
+        let mut has_content = false;
+        let checked = copy(&mut zip.content(entry)?, |bytes| {
+            has_content = true;
+            budget.take_bytes(bytes.len() as u64)
+        });
+        match checked {
+            Ok(()) => fits_any |= has_content,
+            Err(Error::WrongPasswordOrDamaged { .. }) => {
+                entry.obstacle = Some(SkipReason::WrongPassword);
+            }
+            Err(error) => return Err(error),
+        }
+        zip.show_progress()?;
+    }
+    Ok(fits_any)
 }
 
 fn unpack_zip_entries<R: Read + Seek>(

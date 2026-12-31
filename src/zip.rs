@@ -117,45 +117,42 @@ impl<'a, R: Read + Seek> Zip<'a, R> {
     }
 
     pub(crate) fn password_fits(&mut self, entry: &Entry) -> Result<Option<bool>, Error> {
-        if entry.encryption.is_none() {
-            return Ok(None);
-        }
-        entry.content_length()?;
-        let check_byte = self.go_to_content(entry)?.check_byte();
-        self.with_password(entry, |encryption, password, start| {
-            encryption.fits(password, start, check_byte)
-        })
-    }
-
-    fn with_password<T>(
-        &mut self,
-        entry: &Entry,
-        open: impl FnOnce(Encryption, &Password, Vec<u8>) -> T,
-    ) -> Result<Option<T>, Error> {
         let Some(encryption) = entry.encryption else {
             return Ok(None);
         };
+        entry.content_length()?;
+        let check_byte = self.go_to_content(entry)?.check_byte();
+        let start = self.encryption_start(encryption)?;
+        Ok(Some(encryption.fits(self.password(), start, check_byte)))
+    }
+
+    fn encryption_start(&mut self, encryption: Encryption) -> Result<Vec<u8>, Error> {
         let mut start = vec![0; encryption.start_length()];
         if self.source.read_full(&mut start)? < start.len() {
             return Err(cut_short());
         }
-        let password = (self.password.as_ref()).expect("there is a password to decrypt with");
-        Ok(Some(open(encryption, password, start)))
+        Ok(start)
+    }
+
+    fn password(&self) -> &Password {
+        (self.password.as_ref()).expect("there is a password to decrypt with")
     }
 
     pub(crate) fn content<'z>(&'z mut self, entry: &'z Entry) -> Result<Content<'z, 'a, R>, Error> {
         let length = entry.content_length()?;
         self.go_to_content(entry)?;
-        let cipher = self.with_password(entry, Encryption::cipher)?;
+        let decryption = match entry.encryption {
+            Some(encryption) => {
+                let start = self.encryption_start(encryption)?;
+                Some(Decryption::new(encryption.cipher(self.password(), start)))
+            }
+            None => None,
+        };
         Ok(Content {
             stored: Stored {
                 source: &mut self.source,
                 left: length,
-                decryption: cipher.map(|cipher| Decryption {
-                    cipher,
-                    decrypted: Vec::new(),
-                    consumed: 0,
-                }),
+                decryption,
             },
             decoder: match entry.method {
                 _ if length == 0 => Decoder::None,
@@ -185,6 +182,13 @@ impl<'a, R: Read + Seek> Zip<'a, R> {
 
     pub(crate) fn show_progress(&mut self) -> Result<(), Error> {
         self.source.show_progress()
+    }
+
+    pub(crate) fn uncounted<T>(&mut self, read: impl FnOnce(&mut Self) -> T) -> T {
+        self.source.count_reading(false);
+        let result = read(self);
+        self.source.count_reading(true);
+        result
     }
 }
 
@@ -269,6 +273,10 @@ impl Entry {
         })
     }
 
+    pub(crate) fn is_weakly_checked(&self) -> bool {
+        matches!(self.encryption, Some(Encryption::ZipCrypto))
+    }
+
     fn blame(&self, error: Error) -> Error {
         match error {
             Error::Damaged { detail } if self.encryption.is_some() => {
@@ -322,13 +330,17 @@ fn coding(
     } else {
         (record.method, Some(Encryption::ZipCrypto))
     };
-    match (method, encryption) {
-        (0 | 8 | 9, _) if !is_encrypted => Ok((method, None)),
-        (0 | 8 | 9, _) if !has_password => Err(SkipReason::PasswordRequired),
-        (0 | 8 | 9, Some(encryption)) => Ok((method, Some(encryption))),
-        (0 | 8 | 9, None) => Err(SkipReason::UnsupportedEncryption),
-        _ => Err(SkipReason::UnsupportedMethod),
+    if !matches!(method, 0 | 8 | 9) {
+        return Err(SkipReason::UnsupportedMethod);
     }
+    if !is_encrypted {
+        return Ok((method, None));
+    }
+    if !has_password {
+        return Err(SkipReason::PasswordRequired);
+    }
+    let encryption = encryption.ok_or(SkipReason::UnsupportedEncryption)?;
+    Ok((method, Some(encryption)))
 }
 
 pub(crate) struct Content<'z, 'a, R> {
@@ -425,11 +437,31 @@ struct Decryption {
     consumed: usize,
 }
 
+impl Decryption {
+    fn new(cipher: Cipher) -> Self {
+        Self {
+            cipher,
+            decrypted: Vec::new(),
+            consumed: 0,
+        }
+    }
+
+    fn refill(&mut self, encrypted: &[u8]) {
+        self.decrypted.clear();
+        self.decrypted.extend_from_slice(encrypted);
+        self.cipher.decrypt(&mut self.decrypted);
+        self.consumed = 0;
+    }
+}
+
+fn first(bytes: &[u8], count: u64) -> &[u8] {
+    let count = usize::try_from(count).map_or(bytes.len(), |count| count.min(bytes.len()));
+    &bytes[..count]
+}
+
 impl<R: Read> Stored<'_, '_, R> {
     fn buffered(&self) -> &[u8] {
-        let bytes = self.source.buffered();
-        let count = usize::try_from(self.left).map_or(bytes.len(), |left| left.min(bytes.len()));
-        &bytes[..count]
+        first(self.source.buffered(), self.left)
     }
 
     fn take(&mut self, count: usize) {
@@ -469,13 +501,11 @@ impl<R: Read> ByteStream for Stored<'_, '_, R> {
             if self.source.fill()?.is_empty() {
                 return Err(cut_short());
             }
-            if let Some(mut decryption) = self.decryption.take() {
-                decryption.decrypted.clear();
-                decryption.decrypted.extend_from_slice(self.buffered());
-                decryption.cipher.decrypt(&mut decryption.decrypted);
-                decryption.consumed = 0;
-                self.take(decryption.decrypted.len());
-                self.decryption = Some(decryption);
+            if let Some(decryption) = &mut self.decryption {
+                let encrypted = first(self.source.buffered(), self.left);
+                let count = encrypted.len();
+                decryption.refill(encrypted);
+                self.take(count);
             }
         }
         Ok(self.output())

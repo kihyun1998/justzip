@@ -137,13 +137,7 @@ fn shift_rows(state: [u32; 4]) -> [[u8; 4]; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn bytes(hex: &str) -> Vec<u8> {
-        (0..hex.len())
-            .step_by(2)
-            .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
-            .collect()
-    }
+    use crate::hex::hex;
 
     #[test]
     fn matches_the_vectors_of_nist_sp_800_38a() {
@@ -178,10 +172,10 @@ mod tests {
                 ],
             ),
         ] {
-            let aes = Aes::new(&bytes(key));
+            let aes = Aes::new(&hex(key));
             for (plain, encrypted) in plain.into_iter().zip(encrypted) {
-                let block = bytes(plain).try_into().unwrap();
-                assert_eq!(aes.encrypt(block)[..], bytes(encrypted), "{key} {plain}");
+                let block = hex(plain).try_into().unwrap();
+                assert_eq!(aes.encrypt(block)[..], hex(encrypted), "{key} {plain}");
             }
         }
     }

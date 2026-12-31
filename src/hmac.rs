@@ -75,10 +75,7 @@ pub(crate) fn derive_block(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn hex(bytes: &[u8]) -> String {
-        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-    }
+    use crate::hex::hex;
 
     #[test]
     fn matches_the_vectors_of_rfc_2202() {
@@ -129,7 +126,7 @@ mod tests {
         ] {
             let mut hmac = HmacSha1::new(key);
             hmac.update(data);
-            assert_eq!(hex(&hmac.finish()), expected, "case {case}");
+            assert_eq!(hmac.finish()[..], hex(expected), "case {case}");
         }
     }
 
@@ -167,9 +164,10 @@ mod tests {
                 "56fa6aa75548099dcc37d7f03425e0c3",
             ),
         ] {
-            let mut key = vec![0; expected.len() / 2];
+            let expected = hex(expected);
+            let mut key = vec![0; expected.len()];
             derive_key(&HmacSha1::new(password), salt, rounds, &mut key);
-            assert_eq!(hex(&key), expected);
+            assert_eq!(key, expected);
         }
     }
 }

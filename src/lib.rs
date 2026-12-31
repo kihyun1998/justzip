@@ -46,6 +46,8 @@ mod error;
 #[allow(missing_docs)]
 pub mod fuzzing;
 mod gzip;
+#[cfg(test)]
+mod hex;
 mod hmac;
 mod name;
 mod options;

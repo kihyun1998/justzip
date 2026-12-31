@@ -39,6 +39,7 @@ pub(crate) struct Source<'a, R> {
     position: u64,
     length: u64,
     total: u64,
+    counts_reading: bool,
     progress: Option<Progress<'a>>,
 }
 
@@ -52,8 +53,13 @@ impl<'a, R: Read> Source<'a, R> {
             position: 0,
             length: u64::MAX,
             total: 0,
+            counts_reading: true,
             progress,
         }
+    }
+
+    pub(crate) fn count_reading(&mut self, counts: bool) {
+        self.counts_reading = counts;
     }
 
     pub(crate) fn unread(&mut self, count: usize) {
@@ -107,7 +113,9 @@ impl<R: Read> ByteStream for Source<'_, R> {
             };
             self.end += read;
             self.position += read as u64;
-            self.total += read as u64;
+            if self.counts_reading {
+                self.total += read as u64;
+            }
             if read > 0 {
                 self.show_progress()?;
             }
